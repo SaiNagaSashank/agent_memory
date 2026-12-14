@@ -115,17 +115,27 @@ class EventBus:
         with self._lock:
             self._history.clear()
 
-    async def subscribe(self) -> AsyncIterator[PipelineEvent]:
+    def add_subscriber(self, maxsize: int = 256) -> asyncio.Queue[PipelineEvent]:
+        """Register a queue on the running loop. Pair with `remove_subscriber`.
+
+        Waiting on ``queue.get()`` with a timeout is cancellation-safe, unlike
+        cancelling an async generator's ``__anext__`` (which closes the generator).
+        """
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue[PipelineEvent] = asyncio.Queue(maxsize=256)
-        entry = (loop, queue)
+        queue: asyncio.Queue[PipelineEvent] = asyncio.Queue(maxsize=maxsize)
         with self._lock:
-            self._subscribers.append(entry)
+            self._subscribers.append((loop, queue))
+        return queue
+
+    def remove_subscriber(self, queue: asyncio.Queue[PipelineEvent]) -> None:
+        with self._lock:
+            self._subscribers = [entry for entry in self._subscribers if entry[1] is not queue]
+
+    async def subscribe(self) -> AsyncIterator[PipelineEvent]:
+        queue = self.add_subscriber()
         try:
             while True:
                 event = await queue.get()
                 yield event
         finally:
-            with self._lock:
-                if entry in self._subscribers:
-                    self._subscribers.remove(entry)
+            self.remove_subscriber(queue)

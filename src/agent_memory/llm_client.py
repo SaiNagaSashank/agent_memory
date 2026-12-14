@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -111,12 +112,27 @@ class UnifiedLLMClient:
         self.config = config
         self.timeout_seconds = timeout_seconds
         self._openai_client: OpenAI | None = None
+        self._usage_lock = threading.Lock()
+        self._usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "latency_ms": 0.0}
         if config.provider != "ollama":
             self._openai_client = OpenAI(
                 base_url=config.base_url.rstrip("/"),
                 api_key=config.api_key or "empty",
                 timeout=timeout_seconds,
             )
+
+    def usage_snapshot(self) -> dict[str, float]:
+        """Cumulative token usage for this client (used for cost reporting)."""
+        with self._usage_lock:
+            return dict(self._usage)
+
+    def _record_usage(self, resp: LLMResponse) -> LLMResponse:
+        with self._usage_lock:
+            self._usage["calls"] += 1
+            self._usage["prompt_tokens"] += resp.prompt_tokens
+            self._usage["completion_tokens"] += resp.completion_tokens
+            self._usage["latency_ms"] += resp.latency_ms
+        return resp
 
     def chat(
         self,
@@ -136,7 +152,19 @@ class UnifiedLLMClient:
         )
 
         if self.config.provider == "ollama":
-            return self._chat_ollama(
+            return self._record_usage(
+                self._chat_ollama(
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_format=response_format,
+                    force_json=force_json,
+                    started_at=t0,
+                )
+            )
+
+        return self._record_usage(
+            self._chat_openai_compatible(
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -144,14 +172,6 @@ class UnifiedLLMClient:
                 force_json=force_json,
                 started_at=t0,
             )
-
-        return self._chat_openai_compatible(
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            response_format=response_format,
-            force_json=force_json,
-            started_at=t0,
         )
 
     def _chat_ollama(
@@ -327,7 +347,14 @@ def discover_openai_models(base_url: str, api_key: str) -> dict[str, Any]:
 
 
 class ResilientMem0LLM:
-    """Adapter conforming to Mem0's `LLMBase` contract using `UnifiedLLMClient`."""
+    """Adapter conforming to Mem0's `LLMBase.generate_response` contract.
+
+    Mem0 calls this for its native extraction pipeline. Routing through
+    `UnifiedLLMClient` gives Mem0 the same provider support as chat (Ollama native
+    `num_ctx`, Bedrock Mantle, OpenAI-compatible), strips `<think>` blocks, and
+    repairs JSON that small models wrap in prose or code fences.
+    Exceptions propagate so Mem0 raises `LLMError` instead of silently storing nothing.
+    """
 
     def __init__(self, llm_client: UnifiedLLMClient) -> None:
         self.client = llm_client

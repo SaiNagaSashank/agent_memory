@@ -82,8 +82,16 @@ def main() -> int:
                 )
                 if result.get("mlflow_trace_url"):
                     print(f"  MLflow Trace: {result['mlflow_trace_url']}")
+                job = result.get("writeback") or {}
+                if job.get("job_id"):
+                    # Scenarios build on earlier steps, so wait for background extraction to land.
+                    manager.writeback.wait(job["job_id"], timeout=600)
+                    done = manager.writeback.get(job["job_id"])
+                    res = (done.result or {}) if done else {}
+                    events = [f"{k.split('_')[0]}:{e.get('event')}" for k in ("semantic_events", "episodic_events", "procedural_events") for e in res.get(k) or []]
+                    print(f"  Writeback ({done.status if done else '?'}, {done.duration_ms if done else '?'}ms): {', '.join(events) or 'nothing new'}")
             elif step.action == "consolidate":
-                out = manager.consolidate_session(sc.user_id, sc.agent_id, run_id)
+                out = manager.consolidate_session_ordered(sc.user_id, sc.agent_id, run_id)
                 print(f"  Consolidated -> {out}")
             elif step.action == "reset_working":
                 manager.reset_working(sc.user_id, run_id, clear_scratchpad=True)
@@ -91,6 +99,7 @@ def main() -> int:
 
     stats = manager.object_store.get_stats()
     print(f"\n=== Object Store Summary ===\n{stats}")
+    manager.close()
     return 0
 
 

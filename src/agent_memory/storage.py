@@ -1,10 +1,12 @@
-"""Pluggable object-store persistence layer (Local S3-style store today, S3/MinIO later)."""
+"""Pluggable object-store persistence layer: local disk or any S3 API (SeaweedFS, AWS S3, MinIO)."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import threading
+import time
+import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -26,7 +28,7 @@ class StoredObjectMeta:
 
 
 class ObjectStoreBackend(ABC):
-    """Abstract interface allowing seamless switching from local filesystem to S3/MinIO."""
+    """Abstract interface allowing seamless switching from local filesystem to S3-compatible stores."""
 
     backend_name: str = "abstract"
 
@@ -57,6 +59,12 @@ class ObjectStoreBackend(ABC):
     @abstractmethod
     def get_stats(self) -> dict[str, Any]:
         """Return summary statistics for the active storage backend."""
+
+    def flush(self) -> None:
+        """Persist any buffered writes. No-op for unbuffered backends."""
+
+    def close(self) -> None:
+        self.flush()
 
 
 class LocalObjectStore(ObjectStoreBackend):
@@ -166,15 +174,31 @@ class LocalObjectStore(ObjectStoreBackend):
         total_bytes = sum(o.size_bytes for o in objects)
         return {
             "backend": self.backend_name,
+            "label": "local",
             "root": str(self.root_dir),
             "object_count": len(objects),
             "total_bytes": total_bytes,
-            "s3_migration_ready": True,
+            "reachable": True,
         }
 
 
+def _is_missing_key_error(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        code = str((response.get("Error") or {}).get("Code", ""))
+        if code in {"NoSuchKey", "404", "NotFound"}:
+            return True
+    return "NoSuchKey" in str(exc) or "Not Found" in str(exc)
+
+
 class S3ObjectStore(ObjectStoreBackend):
-    """Amazon S3 / MinIO / R2 object-store adapter sharing the exact key layout."""
+    """S3 API adapter (SeaweedFS, AWS S3, MinIO, R2) sharing the local key layout.
+
+    JSONL "appends" are stored as immutable segment objects under ``<key>.d/`` because
+    S3 has no append operation. Records are buffered and flushed every
+    ``segment_max_records`` records or ``segment_max_age_s`` seconds, so a busy event
+    stream costs one PUT per segment instead of a GET+PUT of an ever-growing object.
+    """
 
     backend_name = "s3"
 
@@ -185,6 +209,13 @@ class S3ObjectStore(ObjectStoreBackend):
         region: str = "us-east-1",
         endpoint_url: str = "",
         s3_client: Any = None,
+        *,
+        access_key_id: str = "",
+        secret_access_key: str = "",
+        force_path_style: bool = True,
+        ensure_bucket: bool = True,
+        segment_max_records: int = 50,
+        segment_max_age_s: float = 5.0,
     ) -> None:
         if not bucket:
             raise ValueError("S3ObjectStore requires a non-empty bucket name.")
@@ -192,29 +223,66 @@ class S3ObjectStore(ObjectStoreBackend):
         self.prefix = prefix.strip("/") + "/" if prefix.strip("/") else ""
         self.region = region
         self.endpoint_url = endpoint_url
+        self.label = "seaweedfs" if endpoint_url else "aws-s3"
+        self.segment_max_records = segment_max_records
+        self.segment_max_age_s = segment_max_age_s
+        self._buffers: dict[str, list[dict[str, Any]]] = {}
+        self._buffer_started: dict[str, float] = {}
+        self._lock = threading.RLock()
         if s3_client is not None:
             self._client = s3_client
         else:
             import boto3
+            from botocore.config import Config
 
-            kwargs: dict[str, Any] = {"region_name": region}
+            kwargs: dict[str, Any] = {
+                "region_name": region,
+                "config": Config(
+                    signature_version="s3v4",
+                    s3={"addressing_style": "path" if force_path_style else "auto"},
+                    retries={"max_attempts": 3, "mode": "standard"},
+                    connect_timeout=5,
+                    read_timeout=30,
+                ),
+            }
             if endpoint_url:
                 kwargs["endpoint_url"] = endpoint_url
+            if access_key_id and secret_access_key:
+                kwargs["aws_access_key_id"] = access_key_id
+                kwargs["aws_secret_access_key"] = secret_access_key
             self._client = boto3.client("s3", **kwargs)
-        self._lock = threading.Lock()
+            if ensure_bucket:
+                self._ensure_bucket()
+
+    def _ensure_bucket(self) -> None:
+        from botocore.exceptions import ClientError
+
+        try:
+            self._client.head_bucket(Bucket=self.bucket)
+        except ClientError as exc:
+            code = str((exc.response.get("Error") or {}).get("Code", ""))
+            if code not in {"404", "NoSuchBucket", "NotFound"}:
+                raise
+            params: dict[str, Any] = {"Bucket": self.bucket}
+            if self.region and self.region != "us-east-1" and not self.endpoint_url:
+                params["CreateBucketConfiguration"] = {"LocationConstraint": self.region}
+            self._client.create_bucket(**params)
 
     def _full_key(self, key: str) -> str:
         clean = key.lstrip("/").replace("\\", "/")
+        if ".." in clean.split("/"):
+            raise ValueError(f"Unsafe object key: {key}")
         return f"{self.prefix}{clean}"
 
-    def put_json(self, key: str, payload: Any) -> StoredObjectMeta:
-        body = json.dumps(payload, indent=2, ensure_ascii=False, default=str).encode("utf-8")
-        full_key = self._full_key(key)
+    def _rel_key(self, full_key: str) -> str:
+        return full_key[len(self.prefix) :] if self.prefix and full_key.startswith(self.prefix) else full_key
+
+    def _put_bytes(self, key: str, body: bytes, content_type: str) -> StoredObjectMeta:
         resp = self._client.put_object(
             Bucket=self.bucket,
-            Key=full_key,
+            Key=self._full_key(key),
             Body=body,
-            ContentType="application/json",
+            ContentType=content_type,
         )
         etag = str(resp.get("ETag", "")).strip('"') or hashlib.sha256(body).hexdigest()[:16]
         return StoredObjectMeta(
@@ -225,70 +293,102 @@ class S3ObjectStore(ObjectStoreBackend):
             backend=self.backend_name,
         )
 
-    def get_json(self, key: str) -> Any | None:
-        full_key = self._full_key(key)
+    def _get_bytes(self, key: str) -> bytes | None:
         try:
-            resp = self._client.get_object(Bucket=self.bucket, Key=full_key)
-            return json.loads(resp["Body"].read().decode("utf-8"))
+            resp = self._client.get_object(Bucket=self.bucket, Key=self._full_key(key))
         except Exception as exc:
-            code = getattr(getattr(exc, "response", None), "get", lambda *_: None)("Error", {})
-            if isinstance(code, dict) and code.get("Code") in {"NoSuchKey", "404"}:
-                return None
-            if "NoSuchKey" in str(exc):
+            if _is_missing_key_error(exc):
                 return None
             raise
+        return resp["Body"].read()
+
+    def put_json(self, key: str, payload: Any) -> StoredObjectMeta:
+        body = json.dumps(payload, indent=2, ensure_ascii=False, default=str).encode("utf-8")
+        return self._put_bytes(key, body, "application/json")
+
+    def get_json(self, key: str) -> Any | None:
+        raw = self._get_bytes(key)
+        return None if raw is None else json.loads(raw.decode("utf-8"))
+
+    # ---------------- segmented JSONL ----------------
+
+    @staticmethod
+    def _segment_dir(key: str) -> str:
+        return key.lstrip("/") + ".d/"
+
+    def _flush_key_locked(self, key: str) -> None:
+        records = self._buffers.pop(key, [])
+        self._buffer_started.pop(key, None)
+        if not records:
+            return
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        seg_key = f"{self._segment_dir(key)}{ts}-{uuid.uuid4().hex[:8]}.jsonl"
+        body = "".join(json.dumps(r, ensure_ascii=False, default=str) + "\n" for r in records)
+        self._put_bytes(seg_key, body.encode("utf-8"), "application/x-ndjson")
 
     def append_jsonl(self, key: str, record: dict[str, Any]) -> StoredObjectMeta:
         with self._lock:
-            existing = self.read_jsonl(key, limit=2000)
-            existing.append(record)
-            body = "\n".join(json.dumps(r, ensure_ascii=False, default=str) for r in existing) + "\n"
-            encoded = body.encode("utf-8")
-            full_key = self._full_key(key)
-            resp = self._client.put_object(
-                Bucket=self.bucket,
-                Key=full_key,
-                Body=encoded,
-                ContentType="application/x-ndjson",
-            )
-            etag = str(resp.get("ETag", "")).strip('"') or hashlib.sha256(encoded).hexdigest()[:16]
-            return StoredObjectMeta(
-                key=key.lstrip("/"),
-                size_bytes=len(encoded),
-                updated_at=datetime.now(timezone.utc).isoformat(),
-                etag=etag,
-                backend=self.backend_name,
-            )
+            buf = self._buffers.setdefault(key, [])
+            buf.append(record)
+            started = self._buffer_started.setdefault(key, time.monotonic())
+            if len(buf) >= self.segment_max_records or time.monotonic() - started >= self.segment_max_age_s:
+                self._flush_key_locked(key)
+        return StoredObjectMeta(
+            key=key.lstrip("/"),
+            size_bytes=0,
+            updated_at=datetime.now(timezone.utc).isoformat(),
+            etag="",
+            backend=self.backend_name,
+        )
 
     def read_jsonl(self, key: str, limit: int = 200) -> list[dict[str, Any]]:
-        full_key = self._full_key(key)
-        try:
-            resp = self._client.get_object(Bucket=self.bucket, Key=full_key)
-            text = resp["Body"].read().decode("utf-8")
-        except Exception as exc:
-            if "NoSuchKey" in str(exc):
-                return []
-            raise
-        items: list[dict[str, Any]] = []
-        for raw in text.splitlines()[-limit:]:
-            raw = raw.strip()
-            if raw:
-                items.append(json.loads(raw))
-        return items
+        with self._lock:
+            buffered = list(self._buffers.get(key, []))
+        segments = sorted(
+            (m.key for m in self.list_objects(self._segment_dir(key))),
+            reverse=True,
+        )
+        collected: list[list[dict[str, Any]]] = []
+        count = len(buffered)
+        for seg in segments:
+            if count >= limit:
+                break
+            raw = self._get_bytes(seg)
+            if raw is None:
+                continue
+            rows = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+            collected.append(rows)
+            count += len(rows)
+        # Legacy single-object JSONL written by older versions.
+        if count < limit:
+            raw = self._get_bytes(key)
+            if raw is not None:
+                rows = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+                collected.append(rows)
+        ordered: list[dict[str, Any]] = []
+        for rows in reversed(collected):
+            ordered.extend(rows)
+        ordered.extend(buffered)
+        return ordered[-limit:]
+
+    def flush(self) -> None:
+        with self._lock:
+            for key in list(self._buffers):
+                self._flush_key_locked(key)
+
+    # ---------------- listing ----------------
 
     def list_objects(self, prefix: str = "") -> list[StoredObjectMeta]:
-        search_prefix = self._full_key(prefix)
+        search_prefix = self._full_key(prefix) if prefix else self.prefix
         paginator = self._client.get_paginator("list_objects_v2")
         items: list[StoredObjectMeta] = []
         for page in paginator.paginate(Bucket=self.bucket, Prefix=search_prefix):
             for obj in page.get("Contents", []):
-                full_key = obj["Key"]
-                rel = full_key[len(self.prefix) :] if full_key.startswith(self.prefix) else full_key
                 lm = obj.get("LastModified")
                 ts = lm.isoformat() if hasattr(lm, "isoformat") else datetime.now(timezone.utc).isoformat()
                 items.append(
                     StoredObjectMeta(
-                        key=rel,
+                        key=self._rel_key(obj["Key"]),
                         size_bytes=int(obj.get("Size", 0)),
                         updated_at=ts,
                         etag=str(obj.get("ETag", "")).strip('"'),
@@ -302,26 +402,39 @@ class S3ObjectStore(ObjectStoreBackend):
         return True
 
     def get_stats(self) -> dict[str, Any]:
-        objects = self.list_objects()
-        return {
+        base = {
             "backend": self.backend_name,
+            "label": self.label,
             "bucket": self.bucket,
             "prefix": self.prefix,
             "region": self.region,
             "endpoint_url": self.endpoint_url or "aws-s3",
+        }
+        try:
+            objects = self.list_objects()
+        except Exception as exc:  # noqa: BLE001 - stats must not break health checks
+            return {**base, "reachable": False, "error": str(exc), "object_count": 0, "total_bytes": 0}
+        return {
+            **base,
+            "reachable": True,
             "object_count": len(objects),
             "total_bytes": sum(o.size_bytes for o in objects),
-            "s3_migration_ready": True,
         }
 
 
-def create_object_store(cfg: StorageConfig) -> ObjectStoreBackend:
-    """Instantiate the configured persistent object-store backend."""
-    if cfg.backend == "s3" and cfg.s3_bucket:
+def create_object_store(cfg: StorageConfig, env_settings: dict[str, str] | None = None) -> ObjectStoreBackend:
+    """Instantiate the configured object store. Credentials come from env, never from config."""
+    if cfg.backend == "s3":
+        if not cfg.s3_bucket:
+            raise ValueError("STORAGE_BACKEND=s3 requires S3_BUCKET to be set.")
+        env = env_settings or {}
         return S3ObjectStore(
             bucket=cfg.s3_bucket,
             prefix=cfg.s3_prefix,
             region=cfg.s3_region,
             endpoint_url=cfg.s3_endpoint_url,
+            access_key_id=env.get("s3_access_key_id", ""),
+            secret_access_key=env.get("s3_secret_access_key", ""),
+            force_path_style=cfg.s3_force_path_style,
         )
     return LocalObjectStore(cfg.local_object_store_dir)

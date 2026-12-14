@@ -205,24 +205,60 @@ class MemoryAgent:
                 payload={"model": llm_resp.model, "provider": llm_resp.provider},
             )
 
+            mutations: dict[str, Any] = {
+                "working_evicted": [],
+                "semantic_events": [],
+                "episodic_events": [],
+                "procedural_events": [],
+            }
+            writeback_job: dict[str, Any] | None = None
             if mutate_memory:
-                with self.observability.span("memory_writeback_and_consolidation", span_type="TOOL"):
-                    mutations = self.manager.record_turn_and_extract(
+                # Fast path: Working Memory is updated before replying so the next turn sees it.
+                evicted = self.manager.record_working_turns(
+                    user_id=user_id,
+                    run_id=run_id,
+                    user_message=message,
+                    assistant_message=llm_resp.content,
+                    trace_group_id=trace_group_id,
+                )
+                mutations["working_evicted"] = [t.to_dict() for t in evicted]
+
+                def _extract() -> dict[str, Any]:
+                    with self.observability.span("memory_writeback_and_consolidation", span_type="TOOL") as span:
+                        result = self.manager.extract_long_term(
+                            user_id=user_id,
+                            agent_id=agent_id,
+                            run_id=run_id,
+                            user_message=message,
+                            assistant_message=llm_resp.content,
+                            evicted_turns=evicted,
+                            auto_extract=auto_extract,
+                            trace_group_id=trace_group_id,
+                        )
+                        if span is not None:
+                            span.set_attributes({"trace_group_id": trace_group_id, "user_id": user_id})
+                            span.set_outputs(result)
+                        return result
+
+                if cfg.writeback.mode == "async":
+                    # Slow path: Mem0 extraction runs on the background worker (AgentCore-style).
+                    job = self.manager.writeback.submit(
+                        "turn",
+                        _extract,
                         user_id=user_id,
                         agent_id=agent_id,
                         run_id=run_id,
-                        user_message=message,
-                        assistant_message=llm_resp.content,
-                        auto_extract=auto_extract,
                         trace_group_id=trace_group_id,
                     )
-            else:
-                mutations = {
-                    "working_evicted": [],
-                    "semantic_events": [],
-                    "episodic_events": [],
-                    "procedural_events": [],
-                }
+                    writeback_job = job.to_dict(include_result=False)
+                else:
+                    t_wb = time.perf_counter()
+                    mutations = _extract()
+                    writeback_job = {
+                        "status": "done",
+                        "mode": "sync",
+                        "duration_ms": round((time.perf_counter() - t_wb) * 1000, 2),
+                    }
 
             if root_span is not None:
                 root_span.set_outputs(
@@ -281,6 +317,7 @@ class MemoryAgent:
             "budget_report": budget_report,
             "retrieved": retrieved,
             "mutations": mutations,
+            "writeback": writeback_job,
             "assembled_prompt": assembled_messages,
         }
 

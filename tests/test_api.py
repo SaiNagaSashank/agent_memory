@@ -10,7 +10,7 @@ from agent_memory.config import MemorySystemConfig
 from agent_memory.memory_manager import CognitiveMemoryManager
 from agent_memory.observability import ObservabilityManager
 from app.server import create_app
-from tests.test_memory_layers import _FakeMem0Store, _ScriptedLLMClient
+from tests.test_memory_layers import _ScriptedLLMClient, make_fake_factory
 
 
 def test_api_end_to_end_flows(tmp_path: Path, monkeypatch) -> None:
@@ -20,16 +20,11 @@ def test_api_end_to_end_flows(tmp_path: Path, monkeypatch) -> None:
     cfg.storage.qdrant_base_dir = str(tmp_path / "qdrant")
     cfg.observability.mlflow_enabled = False
 
-    stores: dict[str, _FakeMem0Store] = {}
-
-    def _factory(layer, _cfg, _ext):
-        stores.setdefault(layer, _FakeMem0Store())
-        return stores[layer]
-
     scripted = _ScriptedLLMClient(cfg.resolved_chat_llm())
     monkeypatch.setattr("agent_memory.llm_client.UnifiedLLMClient.chat", lambda self, messages, **kw: scripted.chat(messages, **kw))
+    factory, _stores = make_fake_factory(scripted)
 
-    mgr = CognitiveMemoryManager(cfg, mem0_factory=_factory)
+    mgr = CognitiveMemoryManager(cfg, mem0_factory=factory)
 
     obs = ObservabilityManager(cfg.observability)
     app = create_app(
@@ -37,6 +32,7 @@ def test_api_end_to_end_flows(tmp_path: Path, monkeypatch) -> None:
         env_path=tmp_path / ".env",
         manager=mgr,
         observability=obs,
+        auth_enabled=False,
     )
     client = TestClient(app)
 
@@ -65,6 +61,9 @@ def test_api_end_to_end_flows(tmp_path: Path, monkeypatch) -> None:
     )
     assert chat_res.status_code == 200
     assert "budget_report" in chat_res.json()
+    job_id = chat_res.json()["writeback"]["job_id"]
+    assert client.post("/api/writeback/flush").json()["idle"] is True
+    assert client.get(f"/api/writeback/jobs/{job_id}").json()["status"] == "done"
 
     ablate = client.post(
         "/api/ablation",

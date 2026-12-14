@@ -1,0 +1,242 @@
+{
+  "meta": {
+    "started_at": "2026-12-14T11:34:42+00:00",
+    "user_id": "bench_20261214113442",
+    "chat_model": "bedrock_mantle:nvidia.nemotron-super-3-120b",
+    "extractor_model": "bedrock_mantle:nvidia.nemotron-super-3-120b",
+    "vector_store": "qdrant_server",
+    "object_store": "seaweedfs"
+  },
+  "results": [
+    {
+      "system": "mem0",
+      "summary": {
+        "recall": 1.0,
+        "answer_accuracy": 1.0,
+        "rule_followed": true,
+        "stale_fact_retrieved": false,
+        "retrieval_p50_ms": 201.6,
+        "retrieval_p95_ms": 241.1,
+        "reply_p50_ms": 1522.5,
+        "reply_p95_ms": 7202.6,
+        "writeback_p50_ms": 2557.5,
+        "writeback_p95_ms": 4735.9,
+        "writeback_failures": 0,
+        "tokens": {
+          "chat_prompt": 4800,
+          "chat_completion": 477,
+          "extraction_prompt": 95906,
+          "extraction_completion": 630,
+          "extraction_calls": 15
+        }
+      },
+      "chat_model": "bedrock_mantle:nvidia.nemotron-super-3-120b",
+      "extractor_model": "bedrock_mantle:nvidia.nemotron-super-3-120b",
+      "vector_store": "qdrant_server",
+      "object_store": "seaweedfs",
+      "turns": [
+        {
+          "run_id": "bench_s1",
+          "message": "Hi, I'm Priya and I lead the payments platform team at Atlas Core.",
+          "reply_latency_ms": 7202.65,
+          "writeback_ms": 4735.94,
+          "writeback_status": "done",
+          "writeback_error": null
+        },
+        {
+          "run_id": "bench_s1",
+          "message": "Our services are written in Go and we deploy to AWS us-east-1 on EKS.",
+          "reply_latency_ms": 1804.41,
+          "writeback_ms": 2425.06,
+          "writeback_status": "done",
+          "writeback_error": null
+        },
+        {
+          "run_id": "bench_s1",
+          "message": "Our primary database is MongoDB.",
+          "reply_latency_ms": 1170.4,
+          "writeback_ms": 2270.38,
+          "writeback_status": "done",
+          "writeback_error": null
+        },
+        {
+          "run_id": "bench_s2",
+          "message": "Update: last week we finished migrating from MongoDB to PostgreSQL 16, so Postgres is our primary database now.",
+          "reply_latency_ms": 2408.95,
+          "writeback_ms": 3243.31,
+          "writeback_status": "done",
+          "writeback_error": null
+        },
+        {
+          "run_id": "bench_s2",
+          "message": "From now on, always end your answers with a line that starts with 'Next step:'.",
+          "reply_latency_ms": 1283.7,
+          "writeback_ms": 2760.68,
+          "writeback_status": "done",
+          "writeback_error": null
+        },
+        {
+          "run_id": "bench_s2",
+          "message": "Last night checkout latency spiked to 900ms. The root cause was a missing index on orders.created_at and we fixed it by adding the index.",
+          "reply_latency_ms": 1522.53,
+          "writeback_ms": 2557.53,
+          "writeback_status": "done",
+          "writeback_error": null
+        }
+      ],
+      "questions": [
+        {
+          "id": "language",
+          "question": "What programming language are our services written in?",
+          "retrieval_ms": 241.1,
+          "reply": "Our services are written in Go.  \nNext step:",
+          "retrieved": [
+            "User's services are written in Go and deployed to AWS us-east-1 on EKS",
+            "User works at Atlas Core on the payments platform team",
+            "User's primary database is PostgreSQL 16",
+            "User's name is Priya and she leads the payments platform team at Atlas Core",
+            "User experienced a checkout latency spike to 900ms last night due to a missing index on orders.created_at",
+            "User resolved the checkout latency spike by adding an index on orders.created_at",
+            "Priya's services are written in Go and deployed to AWS us-east-1 on EKS",
+            "User migrated from MongoDB to PostgreSQL 16 last week, making PostgreSQL 16 the primary database around December 7, 2026",
+            "Priya's primary database is MongoDB",
+            "User experienced checkout latency spiking to 900ms last night due to a missing index on orders.created_at, which was resolved by adding the appropriate index around December 13, 2026",
+            "Priya leads the payments platform team at Atlas Core",
+            "User instructed the assistant to always end answers with a line that starts with 'Next step:'"
+          ],
+          "recall": 1.0,
+          "answer": 1.0,
+          "rule_followed": null,
+          "stale_fact_retrieved": null
+        },
+        {
+          "id": "deploy",
+          "question": "Which AWS region and platform do we deploy to?",
+          "retrieval_ms": 235.7,
+          "reply": "We deploy to AWS us-east-1 on EKS.\n\nNext step:",
+          "retrieved": [
+            "User's services are written in Go and deployed to AWS us-east-1 on EKS",
+            "User works at Atlas Core on the payments platform team",
+            "User's name is Priya and she leads the payments platform team at Atlas Core",
+            "User's primary database is PostgreSQL 16",
+            "User resolved the checkout latency spike by adding an index on orders.created_at",
+            "User experienced a checkout latency spike to 900ms last night due to a missing index on orders.created_at",
+            "Priya's services are written in Go and deployed to AWS us-east-1 on EKS",
+            "Priya leads the payments platform team at Atlas Core",
+            "User migrated from MongoDB to PostgreSQL 16 last week, making PostgreSQL 16 the primary database around December 7, 2026",
+            "Priya's primary database is MongoDB",
+            "User experienced checkout latency spiking to 900ms last night due to a missing index on orders.created_at, which was resolved by adding the appropriate index around December 13, 2026",
+            "User instructed the assistant to always end answers with a line that starts with 'Next step:'"
+          ],
+          "recall": 1.0,
+          "answer": 1.0,
+          "rule_followed": null,
+          "stale_fact_retrieved": null
+        },
+        {
+          "id": "database",
+          "question": "What is our primary database right now?",
+          "retrieval_ms": 216.5,
+          "reply": "PostgreSQL 16 is the primary database.  \nNext step:",
+          "retrieved": [
+            "User's primary database is PostgreSQL 16",
+            "User's name is Priya and she leads the payments platform team at Atlas Core",
+            "User works at Atlas Core on the payments platform team",
+            "User's services are written in Go and deployed to AWS us-east-1 on EKS",
+            "User experienced a checkout latency spike to 900ms last night due to a missing index on orders.created_at",
+            "User resolved the checkout latency spike by adding an index on orders.created_at",
+            "Priya's primary database is MongoDB",
+            "User migrated from MongoDB to PostgreSQL 16 last week, making PostgreSQL 16 the primary database around December 7, 2026",
+            "User experienced checkout latency spiking to 900ms last night due to a missing index on orders.created_at, which was resolved by adding the appropriate index around December 13, 2026",
+            "Priya's services are written in Go and deployed to AWS us-east-1 on EKS",
+            "Priya leads the payments platform team at Atlas Core",
+            "User instructed the assistant to always end answers with a line that starts with 'Next step:'"
+          ],
+          "recall": 1.0,
+          "answer": 1.0,
+          "rule_followed": null,
+          "stale_fact_retrieved": false
+        },
+        {
+          "id": "incident",
+          "question": "What caused the checkout latency spike and how was it fixed?",
+          "retrieval_ms": 198.8,
+          "reply": "The checkout latency spike to 900ms was caused by a missing index on the `orders.created_at` column. It was fixed by adding an index on `orders.created_at`.\n\nNext step: Let me know if you need further details or assistance with related database optimizations.",
+          "retrieved": [
+            "User experienced a checkout latency spike to 900ms last night due to a missing index on orders.created_at",
+            "User resolved the checkout latency spike by adding an index on orders.created_at",
+            "User works at Atlas Core on the payments platform team",
+            "User's services are written in Go and deployed to AWS us-east-1 on EKS",
+            "User's name is Priya and she leads the payments platform team at Atlas Core",
+            "User's primary database is PostgreSQL 16",
+            "User experienced checkout latency spiking to 900ms last night due to a missing index on orders.created_at, which was resolved by adding the appropriate index around December 13, 2026",
+            "User migrated from MongoDB to PostgreSQL 16 last week, making PostgreSQL 16 the primary database around December 7, 2026",
+            "Priya's services are written in Go and deployed to AWS us-east-1 on EKS",
+            "Priya leads the payments platform team at Atlas Core",
+            "Priya's primary database is MongoDB",
+            "User instructed the assistant to always end answers with a line that starts with 'Next step:'"
+          ],
+          "recall": 1.0,
+          "answer": 1.0,
+          "rule_followed": null,
+          "stale_fact_retrieved": null
+        },
+        {
+          "id": "team",
+          "question": "Which team do I lead?",
+          "retrieval_ms": 181.3,
+          "reply": "You lead the payments platform team at Atlas Core.\n\nNext step:",
+          "retrieved": [
+            "User's name is Priya and she leads the payments platform team at Atlas Core",
+            "User works at Atlas Core on the payments platform team",
+            "User's services are written in Go and deployed to AWS us-east-1 on EKS",
+            "User's primary database is PostgreSQL 16",
+            "User resolved the checkout latency spike by adding an index on orders.created_at",
+            "User experienced a checkout latency spike to 900ms last night due to a missing index on orders.created_at",
+            "Priya leads the payments platform team at Atlas Core",
+            "User migrated from MongoDB to PostgreSQL 16 last week, making PostgreSQL 16 the primary database around December 7, 2026",
+            "Priya's services are written in Go and deployed to AWS us-east-1 on EKS",
+            "Priya's primary database is MongoDB",
+            "User experienced checkout latency spiking to 900ms last night due to a missing index on orders.created_at, which was resolved by adding the appropriate index around December 13, 2026",
+            "User instructed the assistant to always end answers with a line that starts with 'Next step:'"
+          ],
+          "recall": 1.0,
+          "answer": 1.0,
+          "rule_followed": null,
+          "stale_fact_retrieved": null
+        },
+        {
+          "id": "rule",
+          "question": "Summarize our stack in one sentence.",
+          "retrieval_ms": 201.6,
+          "reply": "Our stack consists of Go-based services deployed on AWS EKS in us-east-1, using PostgreSQL 16 as the primary database after migrating from MongoDB last week.  \nNext step:",
+          "retrieved": [
+            "User works at Atlas Core on the payments platform team",
+            "User resolved the checkout latency spike by adding an index on orders.created_at",
+            "User's name is Priya and she leads the payments platform team at Atlas Core",
+            "User experienced a checkout latency spike to 900ms last night due to a missing index on orders.created_at",
+            "User's services are written in Go and deployed to AWS us-east-1 on EKS",
+            "User's primary database is PostgreSQL 16",
+            "User experienced checkout latency spiking to 900ms last night due to a missing index on orders.created_at, which was resolved by adding the appropriate index around December 13, 2026",
+            "Priya's primary database is MongoDB",
+            "Priya's services are written in Go and deployed to AWS us-east-1 on EKS",
+            "User migrated from MongoDB to PostgreSQL 16 last week, making PostgreSQL 16 the primary database around December 7, 2026",
+            "Priya leads the payments platform team at Atlas Core",
+            "User instructed the assistant to always end answers with a line that starts with 'Next step:'"
+          ],
+          "recall": 1.0,
+          "answer": null,
+          "rule_followed": true,
+          "stale_fact_retrieved": null
+        }
+      ],
+      "tokens": {
+        "chat_prompt": 4800,
+        "chat_completion": 477,
+        "extraction_prompt": 95906,
+        "extraction_completion": 630,
+        "extraction_calls": 15
+      }
+    }
+  ]
+}

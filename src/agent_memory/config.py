@@ -5,23 +5,38 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_DATA_DIR = ROOT_DIR / "data"
 DEFAULT_RUNTIME_CONFIG_PATH = DEFAULT_DATA_DIR / "runtime_config.json"
+DEFAULT_API_KEYS_PATH = DEFAULT_DATA_DIR / "api_keys.json"
 
-DEFAULT_SEMANTIC_PROMPT = """Extract concise, timeless factual memories about the user, their preferences, tools, projects, goals, or constraints.
-Ignore small talk, greetings, and ephemeral filler.
-Return strict JSON: {"facts": ["fact 1", "fact 2"]}. Return {"facts": []} if nothing durable was stated."""
+# Env files read in order; later files only fill keys the earlier ones left unset.
+# `.env` holds LLM credentials; `.env.infra` holds generated SeaweedFS/Qdrant credentials.
+ENV_FILES = (".env", ".env.infra")
 
-DEFAULT_EPISODIC_PROMPT = """Summarize what happened in this interaction as a concise autobiographical episode including the context, action taken, and outcome or lesson learned.
-Return strict JSON: {"facts": ["episode summary"]}. Return {"facts": []} if nothing meaningful occurred."""
+# Mem0's native additive extraction prompt is ~8.4K tokens before the conversation is
+# appended, so the extraction model needs a much larger window than the chat budget.
+MEM0_EXTRACTOR_MIN_CTX = 16384
 
-DEFAULT_PROCEDURAL_PROMPT = """Extract reusable behavioral rules, workflows, formatting preferences, or step-by-step SOPs the user wants the agent to follow in future tasks.
-Return strict JSON: {"facts": ["rule or SOP"]}. Return {"facts": []} if no reusable instruction was given."""
+# These are Mem0 `custom_instructions`: they steer *what* Mem0 extracts. Mem0's own
+# system prompt defines the JSON output format, so these must not specify one.
+DEFAULT_SEMANTIC_PROMPT = """Extract durable facts about the user: preferences, tools, tech stack, projects, team, location, goals, and constraints.
+Write each fact as a short standalone sentence that names the subject (for example "User's primary database is PostgreSQL").
+Ignore greetings, small talk, and anything that is only true for the current moment."""
+
+DEFAULT_EPISODIC_PROMPT = """Record what happened as autobiographical episodes: the situation or problem, the action taken, and the outcome or lesson learned.
+Write each episode as one sentence and keep concrete details such as error codes, parameter values, services, and dates.
+Do not record timeless preferences or general facts here; only events and experiences."""
+
+DEFAULT_PROCEDURAL_PROMPT = """Extract reusable instructions the user wants the assistant to follow in future tasks: response formatting rules, workflows, checklists, and step-by-step procedures.
+Write each one as an imperative rule (for example "Always start answers with a 2-bullet TL;DR").
+Ignore one-off requests that only apply to the current question."""
+
+_LEGACY_PROMPT_MARKERS = ('{"facts"', "Return strict JSON")
 
 
 EMBEDDING_DIMS_CATALOG: dict[str, int] = {
@@ -39,27 +54,44 @@ EMBEDDING_DIMS_CATALOG: dict[str, int] = {
 }
 
 
+def _parse_env_file(path: Path) -> dict[str, str]:
+    """Parse standard and informal `KEY=VALUE` lines (keys may contain spaces)."""
+    parsed: dict[str, str] = {}
+    if not path.exists():
+        return parsed
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        raw_key, raw_val = line.split("=", 1)
+        norm_key = raw_key.strip().lower().replace(" ", "_")
+        value = raw_val.strip().strip('"').strip("'")
+        if not value:
+            continue
+        parsed.setdefault(norm_key, value)
+        parsed.setdefault(raw_key.strip(), value)
+    return parsed
+
+
 def load_env_settings(env_path: Path | str | None = None) -> dict[str, str]:
-    """Parse standard and informal `.env` files without altering existing files.
+    """Parse `.env` (+ `.env.infra`) without altering them.
 
     Supports both standard ``KEY=VALUE`` syntax and user-friendly keys such as
     ``api = ...`` and ``model id=...`` found in the workspace ``.env``.
+    Process environment variables take precedence over file values.
     """
-    path = Path(env_path) if env_path else (ROOT_DIR / ".env")
-    parsed: dict[str, str] = {}
+    if env_path:
+        paths = [Path(env_path)]
+        infra = Path(env_path).with_name(".env.infra")
+        if infra != paths[0]:
+            paths.append(infra)
+    else:
+        paths = [ROOT_DIR / name for name in ENV_FILES]
 
-    if path.exists():
-        for raw_line in path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            raw_key, raw_val = line.split("=", 1)
-            norm_key = raw_key.strip().lower().replace(" ", "_")
-            value = raw_val.strip().strip('"').strip("'")
-            if not value:
-                continue
-            parsed[norm_key] = value
-            parsed[raw_key.strip()] = value
+    parsed: dict[str, str] = {}
+    for path in paths:
+        for key, value in _parse_env_file(path).items():
+            parsed.setdefault(key, value)
 
     def pick(*candidates: str, default: str = "") -> str:
         for key in candidates:
@@ -93,17 +125,34 @@ def load_env_settings(env_path: Path | str | None = None) -> dict[str, str]:
         "default_provider": pick("DEFAULT_LLM_PROVIDER", default="bedrock_mantle" if bedrock_key else "ollama"),
         "embedder_provider": pick("EMBEDDER_PROVIDER", default="fastembed"),
         "embedder_model": pick("EMBEDDER_MODEL", default="BAAI/bge-small-en-v1.5"),
+        # Object store (SeaweedFS speaks the S3 API, so it uses the s3 backend + endpoint URL).
         "storage_backend": pick("STORAGE_BACKEND", default="local"),
         "s3_bucket": pick("S3_BUCKET", default=""),
         "s3_prefix": pick("S3_PREFIX", default="agent-memory/"),
         "s3_region": pick("S3_REGION", default=region),
         "s3_endpoint_url": pick("S3_ENDPOINT_URL", default=""),
+        "s3_access_key_id": pick("S3_ACCESS_KEY_ID", default=""),
+        "s3_secret_access_key": pick("S3_SECRET_ACCESS_KEY", default=""),
+        # Vector store
+        "vector_backend": pick("VECTOR_BACKEND", default="qdrant_embedded"),
+        "qdrant_url": pick("QDRANT_URL", default="http://localhost:6333"),
+        "qdrant_api_key": pick("QDRANT_API_KEY", default=""),
+        # Working memory
+        "working_backend": pick("WORKING_BACKEND", default="sqlite"),
+        "postgres_url": pick("POSTGRES_URL", default=""),
+        # Auth
+        "auth_enabled": pick("AUTH_ENABLED", default="true"),
+        "api_keys_file": pick("API_KEYS_FILE", default=str(DEFAULT_API_KEYS_PATH)),
         "mlflow_tracking_uri": pick(
             "MLFLOW_TRACKING_URI",
             default=f"sqlite:///{(DEFAULT_DATA_DIR / 'mlflow.db').as_posix()}",
         ),
         "mlflow_experiment_name": pick("MLFLOW_EXPERIMENT_NAME", default="agent-memory-4-pillars"),
     }
+
+
+def env_flag(value: str | None) -> bool:
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def mask_secret(secret: str) -> str:
@@ -174,6 +223,13 @@ class WorkingMemoryConfig(BaseModel):
     mirror_to_mem0_run_id: bool = True
 
 
+def _migrate_legacy_prompt(value: str, default: str) -> str:
+    """Replace pre-Mem0-native prompts that demanded a conflicting `{"facts": ...}` format."""
+    if not value or not value.strip() or any(m in value for m in _LEGACY_PROMPT_MARKERS):
+        return default
+    return value
+
+
 class EpisodicMemoryConfig(BaseModel):
     """Layer 2 (Episodic Memory) tuning controls."""
 
@@ -188,6 +244,11 @@ class EpisodicMemoryConfig(BaseModel):
     include_outcomes_and_timestamps: bool = True
     custom_extraction_prompt: str = DEFAULT_EPISODIC_PROMPT
 
+    @field_validator("custom_extraction_prompt", mode="before")
+    @classmethod
+    def _migrate_prompt(cls, v: Any) -> str:
+        return _migrate_legacy_prompt(str(v or ""), DEFAULT_EPISODIC_PROMPT)
+
 
 class SemanticMemoryConfig(BaseModel):
     """Layer 3 (Semantic Memory) tuning controls."""
@@ -197,10 +258,18 @@ class SemanticMemoryConfig(BaseModel):
     max_tokens: int = Field(default=700, ge=64, le=32768)
     similarity_threshold: float = Field(default=0.20, ge=0.0, le=1.0)
     extraction_mode: Literal["auto_every_turn", "on_consolidation", "manual_only"] = "auto_every_turn"
-    conflict_resolution_infer: bool = True
-    min_fact_chars: int = Field(default=6, ge=1, le=200)
+    # Mem0 2.x extraction is additive-only. When enabled, facts contradicted by newly
+    # extracted ones are expired (hidden from retrieval, kept for audit) instead of deleted.
+    supersede_conflicts: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("supersede_conflicts", "conflict_resolution_infer"),
+    )
     custom_fact_extraction_prompt: str = DEFAULT_SEMANTIC_PROMPT
-    custom_update_memory_prompt: str = ""
+
+    @field_validator("custom_fact_extraction_prompt", mode="before")
+    @classmethod
+    def _migrate_prompt(cls, v: Any) -> str:
+        return _migrate_legacy_prompt(str(v or ""), DEFAULT_SEMANTIC_PROMPT)
 
 
 class ProceduralMemoryConfig(BaseModel):
@@ -215,9 +284,24 @@ class ProceduralMemoryConfig(BaseModel):
     infer_on_add: bool = False
     custom_rule_extraction_prompt: str = DEFAULT_PROCEDURAL_PROMPT
 
+    @field_validator("custom_rule_extraction_prompt", mode="before")
+    @classmethod
+    def _migrate_prompt(cls, v: Any) -> str:
+        return _migrate_legacy_prompt(str(v or ""), DEFAULT_PROCEDURAL_PROMPT)
+
+
+class WritebackConfig(BaseModel):
+    """How long-term memory extraction runs relative to the chat reply."""
+
+    # "async": reply returns immediately; Mem0 extraction runs on a background worker
+    # (like AgentCore's asynchronous long-term extraction). "sync": reply waits for it.
+    mode: Literal["async", "sync"] = "async"
+    max_queue: int = Field(default=256, ge=1, le=10000)
+    max_retries: int = Field(default=1, ge=0, le=5)
+
 
 class StorageConfig(BaseModel):
-    """Persistence & pluggable Object Store settings."""
+    """Persistence settings. Infra fields are overridden from env (see `apply_infra_env`)."""
 
     backend: Literal["local", "s3"] = "local"
     local_object_store_dir: str = str((DEFAULT_DATA_DIR / "object_store").as_posix())
@@ -227,7 +311,19 @@ class StorageConfig(BaseModel):
     s3_prefix: str = "agent-memory/"
     s3_region: str = "us-east-1"
     s3_endpoint_url: str = ""
+    s3_force_path_style: bool = True
+    vector_backend: Literal["qdrant_server", "qdrant_embedded"] = "qdrant_embedded"
+    qdrant_url: str = "http://localhost:6333"
+    # Working memory: "sqlite" (original custom store, kept for rollback) or
+    # "langgraph_postgres" (LangGraph PostgresSaver checkpointer). Connection URL comes from env.
+    working_backend: Literal["sqlite", "langgraph_postgres"] = "sqlite"
     auto_snapshot_on_write: bool = True
+
+    @property
+    def object_store_label(self) -> str:
+        if self.backend != "s3":
+            return "local"
+        return "seaweedfs" if self.s3_endpoint_url else "aws-s3"
 
 
 class ObservabilityConfig(BaseModel):
@@ -247,7 +343,7 @@ class MemorySystemConfig(BaseModel):
     llm: LLMProviderConfig = Field(default_factory=LLMProviderConfig)
     use_separate_extractor: bool = False
     extractor_llm: LLMProviderConfig = Field(
-        default_factory=lambda: LLMProviderConfig(temperature=0.05, max_output_tokens=1024)
+        default_factory=lambda: LLMProviderConfig(temperature=0.05, max_output_tokens=2048)
     )
     embedder: EmbedderConfig = Field(default_factory=EmbedderConfig)
     context_budget: ContextBudgetConfig = Field(default_factory=ContextBudgetConfig)
@@ -255,6 +351,7 @@ class MemorySystemConfig(BaseModel):
     episodic: EpisodicMemoryConfig = Field(default_factory=EpisodicMemoryConfig)
     semantic: SemanticMemoryConfig = Field(default_factory=SemanticMemoryConfig)
     procedural: ProceduralMemoryConfig = Field(default_factory=ProceduralMemoryConfig)
+    writeback: WritebackConfig = Field(default_factory=WritebackConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
 
@@ -266,10 +363,16 @@ class MemorySystemConfig(BaseModel):
         """Return the active Mem0 extraction LLM config (shared or split)."""
         source = self.extractor_llm if self.use_separate_extractor else self.llm
         hydrated = _hydrate_llm(source, self.context_budget, env_settings)
-        # Keep extraction deterministic
+        updates: dict[str, Any] = {
+            # Mem0's extraction prompt alone is ~8.4K tokens; never inherit a small chat window.
+            "num_ctx": max(hydrated.num_ctx, MEM0_EXTRACTOR_MIN_CTX),
+            "max_output_tokens": max(hydrated.max_output_tokens, 2048),
+            # Reasoning tokens are wasted on JSON extraction and can crowd out the answer.
+            "thinking_mode": "off",
+        }
         if not self.use_separate_extractor:
-            hydrated = hydrated.model_copy(update={"temperature": min(hydrated.temperature, 0.1)})
-        return hydrated
+            updates["temperature"] = min(hydrated.temperature, 0.1)
+        return hydrated.model_copy(update=updates)
 
 
 def _hydrate_llm(
@@ -308,6 +411,26 @@ def _hydrate_llm(
     return LLMProviderConfig(**data)
 
 
+def apply_infra_env(cfg: MemorySystemConfig, env: dict[str, str]) -> MemorySystemConfig:
+    """Make env the source of truth for infrastructure endpoints (object store + vector DB).
+
+    Infra is provisioned outside the app (docker compose), so the runtime config file and
+    the UI must not be able to point the app at a different store than the one deployed.
+    """
+    backend = env.get("storage_backend", "local")
+    cfg.storage.backend = backend if backend in ("local", "s3") else "local"  # type: ignore[assignment]
+    cfg.storage.s3_bucket = env.get("s3_bucket", "")
+    cfg.storage.s3_prefix = env.get("s3_prefix", "agent-memory/")
+    cfg.storage.s3_region = env.get("s3_region", "us-east-1")
+    cfg.storage.s3_endpoint_url = env.get("s3_endpoint_url", "")
+    vb = env.get("vector_backend", "qdrant_embedded")
+    cfg.storage.vector_backend = vb if vb in ("qdrant_server", "qdrant_embedded") else "qdrant_embedded"  # type: ignore[assignment]
+    cfg.storage.qdrant_url = env.get("qdrant_url", "http://localhost:6333")
+    wb = env.get("working_backend", "sqlite")
+    cfg.storage.working_backend = wb if wb in ("sqlite", "langgraph_postgres") else "sqlite"  # type: ignore[assignment]
+    return cfg
+
+
 def build_preset(preset_name: str, env_settings: dict[str, str] | None = None) -> MemorySystemConfig:
     """Create a named preset configuration hydrated from environment settings."""
     env = env_settings if env_settings is not None else load_env_settings()
@@ -317,18 +440,12 @@ def build_preset(preset_name: str, env_settings: dict[str, str] | None = None) -
             model=env["embedder_model"],
             embedding_dims=EMBEDDING_DIMS_CATALOG.get(env["embedder_model"], 384),
         ),
-        storage=StorageConfig(
-            backend=env["storage_backend"],  # type: ignore[arg-type]
-            s3_bucket=env["s3_bucket"],
-            s3_prefix=env["s3_prefix"],
-            s3_region=env["s3_region"],
-            s3_endpoint_url=env["s3_endpoint_url"],
-        ),
         observability=ObservabilityConfig(
             mlflow_tracking_uri=env["mlflow_tracking_uri"],
             experiment_name=env["mlflow_experiment_name"],
         ),
     )
+    apply_infra_env(base, env)
 
     if preset_name == "local_08b_tight":
         base.active_preset = "local_08b_tight"
@@ -460,7 +577,7 @@ def load_or_create_runtime_config(
     path = Path(config_path) if config_path else DEFAULT_RUNTIME_CONFIG_PATH
     if path.exists():
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return MemorySystemConfig.model_validate(raw)
+        return apply_infra_env(MemorySystemConfig.model_validate(raw), env)
 
     default_preset = (
         "bedrock_nemotron_16k"
@@ -506,4 +623,6 @@ def sanitize_config_for_ui(
             data[section]["api_key_masked"] = mask_secret(raw_key)
         data[section]["has_api_key"] = bool(raw_key or has_env_key or provider == "ollama")
         data[section]["api_key"] = ""
+    data["embedder"]["api_key"] = ""
+    data["storage"]["object_store_label"] = cfg.storage.object_store_label
     return data

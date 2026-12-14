@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -17,11 +18,73 @@ if str(SRC_DIR) not in sys.path:
 from agent_memory.config import DEFAULT_DATA_DIR, load_env_settings  # noqa: E402
 
 
+def _port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def _check_infra(env: dict[str, str]) -> list[str]:
+    """Return a list of problems with the services configured in .env / .env.infra."""
+    problems: list[str] = []
+    if env["storage_backend"] == "s3":
+        try:
+            from agent_memory.storage import S3ObjectStore
+
+            S3ObjectStore(
+                bucket=env["s3_bucket"], prefix=env["s3_prefix"], region=env["s3_region"],
+                endpoint_url=env["s3_endpoint_url"], access_key_id=env["s3_access_key_id"],
+                secret_access_key=env["s3_secret_access_key"],
+            ).list_objects()
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"SeaweedFS/S3 at {env['s3_endpoint_url']}: {exc}")
+    if env["vector_backend"] == "qdrant_server":
+        try:
+            import warnings
+
+            from qdrant_client import QdrantClient
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                client = QdrantClient(url=env["qdrant_url"], api_key=env["qdrant_api_key"] or None, timeout=3)
+                client.get_collections()
+                client.close()
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"Qdrant at {env['qdrant_url']}: {exc}")
+    if env["working_backend"] == "langgraph_postgres":
+        try:
+            import psycopg
+
+            with psycopg.connect(env["postgres_url"], connect_timeout=3) as conn:
+                conn.execute("SELECT 1")
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"Postgres (working memory): {type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}")
+    return problems
+
+
 def main() -> int:
     os.environ["MEM0_TELEMETRY"] = "False"
     DEFAULT_DATA_DIR.mkdir(parents=True, exist_ok=True)
     env = load_env_settings()
     tracking_uri = env["mlflow_tracking_uri"]
+
+    busy = [p for p in (5000, 8000) if not _port_free(p)]
+    if busy:
+        print(f"Port(s) {busy} already in use. Stop the other server first (an earlier start_dashboards run?).")
+        print("  Find it with:  Get-NetTCPConnection -LocalPort " + ",".join(map(str, busy)) + " -State Listen")
+        return 1
+    problems = _check_infra(env)
+    if problems:
+        print("Infrastructure is not reachable:")
+        for p in problems:
+            print(f"  - {p}")
+        print("Start Docker Desktop, then run:  python scripts/setup_infra.py")
+        print("(Or roll back to local stores by setting STORAGE_BACKEND=local, VECTOR_BACKEND=qdrant_embedded,")
+        print(" WORKING_BACKEND=sqlite in .env.infra.)")
+        return 1
 
     python_exe = sys.executable
     mlflow_cmd = [
@@ -57,6 +120,21 @@ def main() -> int:
     print("Starting Agent Memory Studio on http://127.0.0.1:8000 ...")
     studio_proc = subprocess.Popen(studio_cmd, cwd=str(ROOT_DIR), env=child_env)
 
+    # Wait until the Studio actually answers instead of announcing success blindly.
+    import urllib.request
+
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        if studio_proc.poll() is not None:
+            print(f"\nAgent Memory Studio exited with code {studio_proc.returncode}; see the error above.")
+            mlflow_proc.terminate()
+            return 1
+        try:
+            urllib.request.urlopen("http://127.0.0.1:8000/api/health", timeout=2)
+            break
+        except Exception:  # noqa: BLE001 - still starting
+            time.sleep(1)
+
     print("\nDashboards ready:")
     print("  • Interactive Agent Memory Studio: http://127.0.0.1:8000")
     print("  • MLflow 3 GenAI Traces & Metrics: http://127.0.0.1:5000")
@@ -73,6 +151,9 @@ def main() -> int:
     try:
         while True:
             if mlflow_proc.poll() is not None or studio_proc.poll() is not None:
+                name = "MLflow" if mlflow_proc.poll() is not None else "Agent Memory Studio"
+                print(f"\n{name} stopped unexpectedly; shutting down the other server.")
+                _shutdown()
                 break
             time.sleep(0.5)
     except KeyboardInterrupt:

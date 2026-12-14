@@ -1,47 +1,114 @@
-# 4-Part Cognitive Agent Memory Studio (Mem0 + Ollama / Cloud APIs + MLflow 3)
+# Agent Memory Studio: open-source agent memory on Mem0
 
-A complete, observable implementation and interactive workbench demonstrating the **4 Cognitive Agent Memory Layers** using open-source **Mem0** (`mem0ai`), local **Qdrant** vector storage, **Local Ollama (`qwen3.5:0.8b`)**, **Amazon Bedrock Mantle** (from `.env`), or **any Cloud OpenAI-compatible API**.
+A self-hosted proof of concept that replaces Amazon Bedrock AgentCore Memory with open-source
+components, while still using Bedrock models (or Ollama / any OpenAI-compatible API) for chat.
 
-## The 4 Cognitive Memory Pillars
-
-| Memory Type | Cognitive Role | Mem0 & Storage Design |
+| Concern | AgentCore Memory | This project |
 |---|---|---|
-| **1. Working Memory** | Active conversation buffer, current task goal, and JSON scratchpad | SQLite sliding window (`max_turns`, `max_tokens`) with configurable eviction (`consolidate_to_long_term`, `summarize_and_evict`, `fifo`) and optional Mem0 `run_id` mirroring |
-| **2. Episodic Memory** | Autobiographical timeline of past sessions, incidents, and outcomes | Dedicated Mem0 Qdrant store scoped by `user_id` + `run_id` with exponential time-decay recency re-ranking |
-| **3. Semantic Memory** | Timeless user facts, preferences, stack constraints, and domain truths | Dedicated Mem0 Qdrant store scoped by `user_id` using Mem0's LLM conflict reconciliation (`ADD`, `UPDATE`, `DELETE`, `NONE`) |
-| **4. Procedural Memory** | Reusable rules, SOPs, checklists, and learned feedback behaviors | Dedicated Mem0 Qdrant store scoped by `agent_id` with automatic feedback rule distillation and hybrid pinned/semantic retrieval |
+| Short-term memory | Session events | **Working memory**: LangGraph `PostgresSaver` checkpointer (or the original SQLite store) |
+| Long-term memory | Strategies: semantic, user preference, summary, episodic, custom | **Mem0** layers: semantic, episodic, procedural (native `Memory.add(infer=True)` with per-layer custom instructions) |
+| Extraction timing | Asynchronous after `CreateEvent` | Asynchronous background writeback queue (or sync, configurable) |
+| Vector index | Managed | **Qdrant** server |
+| Object storage | Managed | **SeaweedFS** (S3 API): memory snapshots and audit log |
+| Access control | IAM | API keys scoped to `user_id` / `agent_id` |
+| Migration | — | `scripts/import_agentcore.py` copies AgentCore long-term records into Mem0 |
 
-## Key Features
+## Architecture
 
-- **Pluggable Multi-Provider Routing:** Switch live between **Local Ollama (`qwen3.5:0.8b`)** (with `num_ctx` sync and `<think>` cleanup), **Amazon Bedrock Mantle** (`nvidia.nemotron-super-3-120b` from `.env`), **any Cloud OpenAI-compatible API**, or **Split Mode** (local chat + cloud extraction).
-- **Full-Scale Live Memory Configurator:** Tune total context length, per-layer token caps, overflow strategies, `top_k`, similarity thresholds, episodic decay half-life, consolidation triggers, and custom Mem0 extraction prompts.
-- **4-Page Interactive Dashboard (`http://127.0.0.1:8000`):**
-  1. **Studio & Chat** — Live chat, layer ablation toggles, side-by-side ablation comparator, and 4 guided demo scenarios.
-  2. **Live Data-Flow Monitor** — Real-time Server-Sent Events (SSE) pipeline visualization, context window diffs, and streaming mutation ledger.
-  3. **Persistent & Episodic Store Explorer** — Inspect all stored Episodic timelines, Semantic facts, Procedural rules, Working SQLite sessions, and S3-layout object snapshots.
-  4. **Memory & Model Configurator** — Live presets, parameter tuning, and provider switching.
-- **Object-Store-Ready Persistence:** Uses `LocalObjectStore` (`./data/object_store/`) with an S3 key hierarchy today and includes a `boto3`-backed `S3ObjectStore` adapter for drop-in migration to S3 / MinIO later.
-- **MLflow 3 GenAI Dashboard (`http://127.0.0.1:5000`):** Traces every memory lookup, context allocation, LLM call, and Mem0 writeback with logged memory hyperparameters.
+```
+chat request ──► MemoryAgent
+                  ├─ retrieve: Working (LangGraph/Postgres) + Episodic/Semantic/Procedural (Mem0 → Qdrant)
+                  ├─ ContextBudgetAllocator: per-layer + total token limits
+                  ├─ LLM (Bedrock Mantle / Ollama / OpenAI-compatible)
+                  ├─ append turn to Working Memory (in the request)
+                  └─ queue writeback ──► worker: Mem0 extraction → supersede contradicted facts
+                                                 → snapshots + audit log to SeaweedFS
+```
 
-## Quickstart
+What Mem0 does and what this code adds:
+
+- **Mem0:** extraction (its own prompt, steered by `custom_instructions`), hash dedup, entity
+  linking, history, hybrid dense + BM25 search, scoping by `user_id` / `agent_id` / `run_id`,
+  `expiration_date`, `delete_all`.
+- **Added here:** Mem0 2.x only adds facts, so after each add the extractor LLM marks
+  contradicted facts as superseded (expired via Mem0, kept for audit). Episodic results get a
+  recency re-rank. Procedural rules are learned when the user says things like "from now on".
+  Working memory and prompt assembly are outside Mem0's scope.
+
+## Run it
+
+Requirements: Docker Desktop, the project `.venv`, and LLM credentials in `.env`
+(see `.env.example`).
 
 ```powershell
-# 1. Activate environment
 .\.venv\Scripts\Activate.ps1
-
-# 2. Start both MLflow 3 (:5000) and Agent Memory Studio (:8000)
+python scripts/setup_infra.py          # first run: add --migrate to copy existing local data
 python scripts/start_dashboards.py
 ```
 
-Or run the guided CLI demonstration:
+- Studio: http://127.0.0.1:8000 (sign in with an API key)
+- MLflow traces and metrics: http://127.0.0.1:5000
+
+`setup_infra.py` is idempotent. On first run it writes `.env.infra` with random credentials,
+starts SeaweedFS, Qdrant and Postgres with docker compose, waits until they answer, and creates
+an admin API key (printed once). `start_dashboards.py` refuses to start if a port is busy or a
+service is unreachable, and tells you what to fix.
+
+Stop: `Ctrl+C`, then `docker compose --env-file .env.infra down`. Do not add `-v`; it deletes the
+data volumes.
+
+## Configuration
+
+| File | Holds | Committed |
+|---|---|---|
+| `.env` | LLM credentials (`api = ...`, `model id=...` or standard keys) | no |
+| `.env.infra` | SeaweedFS, Qdrant, Postgres endpoints and credentials, backend switches | no |
+| `data/runtime_config.json` | Memory tuning saved from the Studio UI | no |
+| `data/api_keys.json` | SHA-256 hashes of API keys | no |
+
+Infrastructure endpoints come only from env, so the UI cannot point the app at a store that
+isn't deployed. Backend switches in `.env.infra` (restart after changing):
+
+| Variable | Values | Rollback value |
+|---|---|---|
+| `STORAGE_BACKEND` | `s3` (SeaweedFS) / `local` | `local` |
+| `VECTOR_BACKEND` | `qdrant_server` / `qdrant_embedded` | `qdrant_embedded` |
+| `WORKING_BACKEND` | `langgraph_postgres` / `sqlite` | `sqlite` |
+
+The local fallbacks still hold the data they had before migration.
+
+## API keys
 
 ```powershell
-python scripts/run_cli_demo.py --preset local_08b_balanced
-python scripts/run_cli_demo.py --preset bedrock_nemotron_16k
+python scripts/create_api_key.py --admin --name studio-admin
+python scripts/create_api_key.py --name keos-team --user-ids alice,bob --agent-ids keos_agent
+python scripts/create_api_key.py --list
+python scripts/create_api_key.py --revoke <key_id>
 ```
 
-Run tests:
+Send keys as `X-API-Key` or `Authorization: Bearer`. A tenant key can only read and write the
+users and agents it lists; other tenants' memories, jobs, events and objects return 404/403.
+Config changes need an admin key. `DELETE /api/users/{user_id}` erases a user everywhere.
 
-```powershell
-.\.venv\Scripts\pytest.exe -v tests/
-```
+## Tools
+
+| Command | Purpose |
+|---|---|
+| `python scripts/run_cli_demo.py --preset bedrock_nemotron_16k` | Run the four guided scenarios in the terminal |
+| `python scripts/benchmark_memory.py [--price-in X --price-out Y]` | Recall, answer accuracy, stale facts, latency, tokens; report in `reports/` and MLflow |
+| `python scripts/benchmark_memory.py --agentcore-memory-id <id>` | Same dataset against AgentCore for a side-by-side (needs IAM credentials) |
+| `python scripts/import_agentcore.py --memory-id <id> --dry-run` | Import AgentCore long-term records into Mem0 (idempotent) |
+| `python scripts/migrate_qdrant_to_server.py` | Copy embedded Qdrant data to the Qdrant server |
+| `.\.venv\Scripts\pytest.exe -q tests` | Test suite |
+
+The AgentCore importer was validated against the boto3 service model with botocore's Stubber,
+not against a live AgentCore resource.
+
+## Known limitations
+
+- Mem0's extraction prompt is about 8.4K tokens, so the extractor always gets at least a 16K
+  context window. Very small local models may extract poorly; use the Bedrock preset or Split
+  Mode with a larger extractor.
+- Mem0's history database is a local SQLite file per layer, so running several app instances
+  still needs a shared history store.
+- Services bind to `127.0.0.1` over plain HTTP. Put TLS in front before exposing them.

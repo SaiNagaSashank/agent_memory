@@ -3,54 +3,77 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Agent Memory Studio • 4-Part Cognitive Memory</title>
+  <title>Agent Memory Studio | Cognitive Memory Operations</title>
   <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="icon" href="data:," />
 </head>
 <body>
+  <!-- ==================== LOGIN OVERLAY ==================== -->
+  <div id="login-overlay" class="login-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="login-title">
+    <form id="login-form" class="login-card">
+      <div class="brand-logo" aria-hidden="true"><span></span><span></span><span></span></div>
+      <h2 id="login-title">Agent Memory Studio</h2>
+      <p class="muted small">Enter an API key. Create one with <code>python scripts/create_api_key.py --admin</code>.</p>
+      <input id="login-key" type="password" autocomplete="current-password" placeholder="am_..." required />
+      <div id="login-error" class="form-error hidden"></div>
+      <button class="btn btn-primary btn-full" type="submit" id="btn-login">Sign in</button>
+      <p class="muted small">The key is kept in this browser tab only (sessionStorage).</p>
+    </form>
+  </div>
+
   <div class="app-shell">
     <!-- ==================== LEFT SIDEBAR ==================== -->
     <aside class="sidebar">
       <div class="sidebar-brand">
-        <div class="brand-logo">M0</div>
+        <div class="brand-logo" aria-hidden="true"><span></span><span></span><span></span></div>
         <div>
           <div class="brand-title">Agent Memory</div>
-          <div class="brand-sub">Mem0 • 4 Cognitive Layers</div>
+          <div class="brand-sub">Cognitive operations</div>
         </div>
       </div>
 
-      <div class="nav-section-label">Workspace</div>
       <nav class="sidebar-nav" role="tablist">
-        <button class="nav-item active" data-page="chat">
-          <span class="nav-icon">💬</span>
-          <span>Chat Workspace</span>
-        </button>
-        <button class="nav-item" data-page="scenarios">
-          <span class="nav-icon">🧪</span>
-          <span>Scenarios &amp; Ablation</span>
-        </button>
-        <button class="nav-item" data-page="flow">
-          <span class="nav-icon">⚡</span>
-          <span>Live Data-Flow</span>
-          <span class="live-dot" id="sse-dot" title="Live SSE Stream"></span>
-        </button>
-        <button class="nav-item" data-page="store">
-          <span class="nav-icon">🗄️</span>
-          <span>Memory &amp; Store</span>
-        </button>
+        <div class="nav-group">
+          <div class="nav-section-label">Work</div>
+          <button class="nav-item active" data-page="chat">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 15a3 3 0 0 1-3 3H9l-5 3V6a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v9Z"/><path d="M8 10h8M8 14h5"/></svg></span>
+            <span>AI Workspace</span>
+          </button>
+          <button class="nav-item" data-page="store">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="7" ry="3"/><path d="M5 5v7c0 1.66 3.13 3 7 3s7-1.34 7-3V5M5 12v7c0 1.66 3.13 3 7 3s7-1.34 7-3v-7"/></svg></span>
+            <span>Memory Library</span>
+          </button>
+        </div>
 
-        <div class="nav-section-label" style="margin-top:14px">Configuration</div>
-        <button class="nav-item" data-page="memory">
-          <span class="nav-icon">🎛️</span>
-          <span>Memory &amp; Context</span>
-        </button>
-        <button class="nav-item" data-page="models">
-          <span class="nav-icon">🔌</span>
-          <span>Models &amp; Storage</span>
-        </button>
+        <div class="nav-group">
+          <div class="nav-section-label">Observe</div>
+          <button class="nav-item" data-page="flow">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 12h4l2.5-6 4 12 2.5-6H21"/></svg></span>
+            <span>Flow Monitor</span>
+            <span class="live-dot" id="sse-dot" title="Live SSE Stream"></span>
+          </button>
+          <button class="nav-item" data-page="scenarios">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M9 3h6M10 3v5l-5.4 8.47A3.15 3.15 0 0 0 7.26 21h9.48a3.15 3.15 0 0 0 2.66-4.53L14 8V3"/><path d="M8 15h8"/></svg></span>
+            <span>Experiment Lab</span>
+          </button>
+        </div>
+
+        <div class="nav-group nav-group-system">
+          <div class="nav-section-label">Configure</div>
+          <button class="nav-item" data-page="memory">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4"/><circle cx="12" cy="12" r="4"/></svg></span>
+            <span>Memory Controls</span>
+          </button>
+          <button class="nav-item" data-page="models">
+            <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h4"/></svg></span>
+            <span>Models &amp; Infrastructure</span>
+          </button>
+        </div>
       </nav>
 
       <div class="sidebar-footer">
-        <div class="status-card">
+        <div class="status-card status-card-platform">
+          <div class="status-card-title">Platform status</div>
           <div class="status-row">
             <span class="muted">Model</span>
             <strong id="badge-model" class="truncate">Loading...</strong>
@@ -60,12 +83,27 @@
             <strong id="badge-ctx">—</strong>
           </div>
           <div class="status-row">
-            <span class="muted">Storage</span>
-            <strong id="badge-storage">local</strong>
+            <span class="muted">Vectors</span>
+            <strong id="badge-vector" class="truncate"><span class="dot"></span>—</strong>
+          </div>
+          <div class="status-row">
+            <span class="muted">Objects</span>
+            <strong id="badge-storage" class="truncate"><span class="dot"></span>—</strong>
+          </div>
+          <div class="status-row">
+            <span class="muted">Writeback</span>
+            <strong id="badge-writeback">—</strong>
           </div>
         </div>
+        <div class="status-card">
+          <div class="status-row">
+            <span class="muted">Signed in</span>
+            <strong id="badge-principal" class="truncate">—</strong>
+          </div>
+          <button class="btn btn-xs btn-outline hidden" id="btn-logout" type="button">Sign out</button>
+        </div>
         <a class="btn btn-outline btn-full" id="mlflow-link" href="http://127.0.0.1:5000" target="_blank" rel="noopener">
-          Open MLflow 3 Dashboard ↗
+          Open MLflow dashboard
         </a>
       </div>
     </aside>
@@ -77,22 +115,37 @@
 
       <!-- ========== PAGE 1: CHAT WORKSPACE ========== -->
       <section id="page-chat" class="page active page-chat-layout">
+        <div class="workspace-intro">
+          <div>
+            <div class="eyebrow">Agent Memory Studio</div>
+            <h1>Memory-enabled conversations</h1>
+          </div>
+          <div class="workspace-status"><span class="status-indicator"></span>System ready</div>
+        </div>
         <header class="page-topbar">
-          <div class="identity-compact">
-            <label class="inline-tag">User <input id="input-user-id" type="text" value="demo_engineer" /></label>
-            <label class="inline-tag">Agent <input id="input-agent-id" type="text" value="memory_studio_agent" /></label>
-            <label class="inline-tag">Session <input id="input-run-id" type="text" value="session_1" /></label>
+          <div class="identity-block">
+            <span class="field-label">Active identity</span>
+            <div class="identity-compact">
+              <label class="inline-tag">User <input id="input-user-id" type="text" value="demo_engineer" /></label>
+              <label class="inline-tag">Agent <input id="input-agent-id" type="text" value="memory_studio_agent" /></label>
+              <label class="inline-tag">Session <input id="input-run-id" type="text" value="session_1" /></label>
+            </div>
           </div>
           <div class="topbar-controls">
-            <div class="layer-pills">
+            <div class="layer-tool">
+              <span class="field-label">Layers</span>
+              <div class="layer-pills">
               <label class="layer-pill working"><input type="checkbox" id="ablate-working" checked /> Working</label>
               <label class="layer-pill episodic"><input type="checkbox" id="ablate-episodic" checked /> Episodic</label>
               <label class="layer-pill semantic"><input type="checkbox" id="ablate-semantic" checked /> Semantic</label>
               <label class="layer-pill procedural"><input type="checkbox" id="ablate-procedural" checked /> Procedural</label>
+              </div>
             </div>
-            <button class="btn btn-sm" id="btn-consolidate" title="Promote Working Memory into Episodic + Semantic">Consolidate</button>
+            <div class="quick-actions">
+            <button class="btn btn-sm" id="btn-consolidate" title="Promote Working Memory into Episodic + Semantic (waits for queued writeback)">Consolidate</button>
             <button class="btn btn-sm btn-warn" id="btn-reset-working" title="Clear short-term Working Memory only">New Session</button>
             <button class="btn btn-sm btn-outline" id="btn-toggle-xray">Turn Context ▸</button>
+            </div>
           </div>
         </header>
 
@@ -114,8 +167,8 @@
               <div class="composer-box">
                 <textarea id="chat-input" rows="2" placeholder="Message the memory-enabled agent... (Enter to send, Shift+Enter for newline)"></textarea>
                 <div class="composer-footer">
-                  <label class="small muted"><input type="checkbox" id="chk-auto-extract" checked /> Auto-extract memories on turn</label>
-                  <button class="btn btn-primary" id="btn-send">Send Message</button>
+                  <label class="small muted"><input type="checkbox" id="chk-auto-extract" checked /> Extract long-term memories after each turn</label>
+                  <button class="btn btn-primary" id="btn-send">Send</button>
                 </div>
               </div>
             </div>
@@ -287,14 +340,25 @@
             <div id="flow-event-ledger" class="event-ledger"></div>
           </div>
         </div>
+
+        <div class="card">
+          <div class="section-head">
+            <div>
+              <h3>Background Writeback Jobs</h3>
+              <p class="muted small">Replies return as soon as the LLM answers. Mem0 extraction, supersession, and snapshots run here afterwards, in order.</p>
+            </div>
+            <button class="btn btn-sm btn-outline" id="btn-jobs-refresh">Refresh</button>
+          </div>
+          <div id="writeback-jobs" class="jobs-table"></div>
+        </div>
       </section>
 
       <!-- ========== PAGE 4: MEMORY & PERSISTENT STORE EXPLORER ========== -->
       <section id="page-store" class="page">
         <div class="page-header">
           <div>
-            <h2>Persistent &amp; Episodic Memory Explorer</h2>
-            <p class="muted">Inspect, search, edit, or delete what each cognitive store currently holds, and browse S3-layout Object Store snapshots.</p>
+            <h2>Memory &amp; Store Explorer</h2>
+            <p class="muted">Inspect, search, edit, or delete what each Mem0 layer holds (Qdrant), and browse snapshots in the object store.</p>
           </div>
           <div class="row-gap">
             <input id="store-filter-user" type="text" placeholder="Filter User ID (default: active)" style="width:190px" />
@@ -312,8 +376,8 @@
               <button class="subtab active" data-store-tab="episodic">Episodic Timeline</button>
               <button class="subtab" data-store-tab="semantic">Semantic Facts</button>
               <button class="subtab" data-store-tab="procedural">Procedural Rules</button>
-              <button class="subtab" data-store-tab="working">Working SQLite Sessions</button>
-              <button class="subtab" data-store-tab="objects">Object-Store Keys (S3-Ready)</button>
+              <button class="subtab" data-store-tab="working">Working Sessions</button>
+              <button class="subtab" data-store-tab="objects">Object Store (SeaweedFS)</button>
             </div>
             <div id="store-records-container" class="store-records"></div>
           </div>
@@ -327,7 +391,7 @@
                   <option value="episodic">Episodic Event</option>
                   <option value="procedural">Procedural Rule / SOP</option>
                 </select>
-                <label class="small muted"><input type="checkbox" id="add-mem-infer" /> Run LLM extraction</label>
+                <label class="small muted"><input type="checkbox" id="add-mem-infer" /> Run Mem0 extraction (infer)</label>
               </div>
               <textarea id="add-mem-content" rows="2" placeholder="Manually store a memory in Mem0 + Object Store..."></textarea>
               <button class="btn btn-sm btn-primary" id="btn-add-memory">Save to Store</button>
@@ -422,7 +486,7 @@
               </label>
               <label>Interval Turns (N) <input id="cfg-em-interval" type="number" min="1" max="50" /></label>
             </div>
-            <label class="small muted">Custom Episodic Extraction Prompt
+            <label class="small muted">Mem0 custom instructions (episodic) — what to extract, not the output format
               <textarea id="cfg-em-prompt" rows="3"></textarea>
             </label>
           </div>
@@ -431,7 +495,7 @@
             <h3>Layer 3: Semantic &amp; Layer 4: Procedural</h3>
             <div class="form-grid">
               <label class="row-gap small"><input type="checkbox" id="cfg-sm-enabled" /> Semantic Enabled</label>
-              <label class="row-gap small"><input type="checkbox" id="cfg-sm-infer" /> LLM Conflict Resolution (ADD/UPDATE/DELETE)</label>
+              <label class="row-gap small" title="Mem0 2.x only adds facts. When on, facts contradicted by a newer fact are expired (hidden from retrieval, kept for audit)."><input type="checkbox" id="cfg-sm-infer" /> Supersede contradicted facts</label>
               <label>Semantic Top-K <input id="cfg-sm-topk" type="number" min="1" max="50" /></label>
               <label>Semantic Max Tokens <input id="cfg-sm-max-tokens" type="number" min="64" max="32768" /></label>
               <label>Semantic Threshold <input id="cfg-sm-threshold" type="number" step="0.05" min="0" max="1" /></label>
@@ -443,8 +507,8 @@
                 </select>
               </label>
             </div>
-            <label class="small muted">Custom Semantic Fact Extraction Prompt
-              <textarea id="cfg-sm-prompt" rows="2"></textarea>
+            <label class="small muted">Mem0 custom instructions (semantic)
+              <textarea id="cfg-sm-prompt" rows="3"></textarea>
             </label>
             <hr class="sep" />
             <div class="form-grid">
@@ -459,11 +523,22 @@
                   <option value="always_include_pinned">Always Include Pinned</option>
                 </select>
               </label>
-              <label class="row-gap small"><input type="checkbox" id="cfg-pm-infer" /> Summarize Rules on Add</label>
+              <label class="row-gap small"><input type="checkbox" id="cfg-pm-infer" /> Run Mem0 extraction on manual add</label>
             </div>
-            <label class="small muted">Custom Procedural Rule Prompt
-              <textarea id="cfg-pm-prompt" rows="2"></textarea>
+            <label class="small muted">Mem0 custom instructions (procedural)
+              <textarea id="cfg-pm-prompt" rows="3"></textarea>
             </label>
+            <hr class="sep" />
+            <h3>Writeback</h3>
+            <div class="form-grid">
+              <label>Writeback Mode
+                <select id="cfg-wb-mode">
+                  <option value="async">Async (reply first, extract in background)</option>
+                  <option value="sync">Sync (reply waits for extraction)</option>
+                </select>
+              </label>
+              <label>Retries on LLM failure <input id="cfg-wb-retries" type="number" min="0" max="5" /></label>
+            </div>
           </div>
         </div>
       </section>
@@ -547,18 +622,16 @@
               <label>Embedding Dims <input id="cfg-emb-dims" type="number" min="64" max="8192" /></label>
               <label>Embedder Base URL <input id="cfg-emb-base-url" type="text" placeholder="Optional" /></label>
             </div>
-            <hr class="sep" />
-            <div class="form-grid">
-              <label>Persistent Storage Backend
-                <select id="cfg-storage-backend">
-                  <option value="local">Local Object Store (./data/object_store)</option>
-                  <option value="s3">Amazon S3 / MinIO Object Store</option>
-                </select>
-              </label>
-              <label>S3 Bucket <input id="cfg-s3-bucket" type="text" placeholder="my-memory-bucket" /></label>
-              <label>S3 Prefix <input id="cfg-s3-prefix" type="text" placeholder="agent-memory/" /></label>
-              <label>S3 Endpoint URL <input id="cfg-s3-endpoint" type="text" placeholder="Blank for AWS S3 or MinIO URL" /></label>
+            <p class="small muted">Changing the embedder or its dimensions switches to a different Qdrant collection; existing memories stay in the old one.</p>
+          </div>
+
+          <div class="card">
+            <div class="section-head">
+              <h3>Infrastructure</h3>
+              <button class="btn btn-xs btn-outline" id="btn-infra-refresh" type="button">Re-check</button>
             </div>
+            <p class="small muted">Set by <code>.env.infra</code> and <code>docker-compose.yml</code> (run <code>python scripts/setup_infra.py</code>). Read-only here so the app can't be pointed at a store that isn't deployed.</p>
+            <div id="infra-status" class="infra-grid"></div>
           </div>
         </div>
       </section>
