@@ -167,7 +167,10 @@
               <div class="composer-box">
                 <textarea id="chat-input" rows="2" placeholder="Message the memory-enabled agent... (Enter to send, Shift+Enter for newline)"></textarea>
                 <div class="composer-footer">
-                  <label class="small muted"><input type="checkbox" id="chk-auto-extract" checked /> Extract long-term memories after each turn</label>
+                  <div class="row-gap">
+                    <label class="small muted"><input type="checkbox" id="chk-auto-extract" checked /> Extract long-term memories after each turn</label>
+                    <label class="small muted" title="Let the agent list, read, create, and delete this user's files"><input type="checkbox" id="chk-file-tools" checked /> Agent can use files</label>
+                  </div>
                   <button class="btn btn-primary" id="btn-send">Send</button>
                 </div>
               </div>
@@ -376,6 +379,7 @@
               <button class="subtab active" data-store-tab="episodic">Episodic Timeline</button>
               <button class="subtab" data-store-tab="semantic">Semantic Facts</button>
               <button class="subtab" data-store-tab="procedural">Procedural Rules</button>
+              <button class="subtab" data-store-tab="files">Files</button>
               <button class="subtab" data-store-tab="working">Working Sessions</button>
               <button class="subtab" data-store-tab="objects">Object Store (SeaweedFS)</button>
             </div>
@@ -538,6 +542,14 @@
                 </select>
               </label>
               <label>Retries on LLM failure <input id="cfg-wb-retries" type="number" min="0" max="5" /></label>
+            </div>
+            <hr class="sep" />
+            <h3>Agent File Tools</h3>
+            <div class="form-grid">
+              <label class="row-gap small"><input type="checkbox" id="cfg-tools-enabled" /> Agent can list, read, create, and delete files</label>
+              <label>Max tool rounds per turn <input id="cfg-tools-rounds" type="number" min="1" max="10" /></label>
+              <label>Max characters per file read <input id="cfg-tools-read-chars" type="number" min="500" max="100000" step="500" /></label>
+              <label>Upload size limit (MB) <input id="cfg-tools-upload-mb" type="number" min="1" max="500" /></label>
             </div>
           </div>
         </div>

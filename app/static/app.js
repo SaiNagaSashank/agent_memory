@@ -336,6 +336,13 @@ function populateConfigForm(cfg) {
 
   setVal("cfg-wb-mode", cfg.writeback.mode);
   setVal("cfg-wb-retries", cfg.writeback.max_retries);
+
+  setVal("cfg-tools-enabled", cfg.tools.files_enabled);
+  setVal("cfg-tools-rounds", cfg.tools.max_tool_rounds);
+  setVal("cfg-tools-read-chars", cfg.tools.read_max_chars);
+  setVal("cfg-tools-upload-mb", cfg.tools.max_upload_mb);
+  $("chk-file-tools").checked = Boolean(cfg.tools.files_enabled);
+  $("chk-file-tools").disabled = !cfg.tools.files_enabled;
 }
 
 on("cfg-split-extractor", "change", (e) => $("cfg-extractor-box").classList.toggle("hidden", !e.target.checked));
@@ -457,6 +464,12 @@ function buildConfigPatch() {
     writeback: {
       mode: $("cfg-wb-mode").value,
       max_retries: int("cfg-wb-retries"),
+    },
+    tools: {
+      files_enabled: $("cfg-tools-enabled").checked,
+      max_tool_rounds: int("cfg-tools-rounds"),
+      read_max_chars: int("cfg-tools-read-chars"),
+      max_upload_mb: int("cfg-tools-upload-mb"),
     },
   };
   const keyVal = $("cfg-llm-api-key").value.trim();
@@ -650,6 +663,18 @@ function decorateAssistantBubble(div, meta) {
     ${meta.mlflow_trace_url ? `<a class="btn btn-xs btn-outline" href="${escapeHtml(meta.mlflow_trace_url)}" target="_blank" rel="noopener">Trace ↗</a>` : ""}`;
   div.appendChild(metaBar);
 
+  if ((meta.tool_calls || []).length) {
+    const tl = document.createElement("div");
+    tl.className = "tool-log";
+    tl.innerHTML = meta.tool_calls
+      .map((t) => `<div class="tool-row ${t.ok ? "" : "failed"}"><span class="pill pill-storage">${escapeHtml(t.tool)}</span> ${escapeHtml(t.summary)}</div>`)
+      .join("");
+    div.appendChild(tl);
+    if (meta.tool_calls.some((t) => t.ok && ["write_file", "delete_file"].includes(t.tool)) && state.storeTab === "files") {
+      refreshFiles().catch(() => {});
+    }
+  }
+
   const wb = document.createElement("div");
   wb.className = "wb-status";
   div.appendChild(wb);
@@ -745,6 +770,7 @@ async function sendChat(overrideText = null) {
         message: text,
         enabled_layers: getEnabledLayers(),
         auto_extract: $("chk-auto-extract").checked,
+        use_tools: $("chk-file-tools").checked,
       }),
     });
     pending.remove();
@@ -998,9 +1024,14 @@ async function refreshStoreExplorer() {
   const id = getIdentity();
   const userFilter = $("store-filter-user").value.trim() || id.user_id;
   const q = new URLSearchParams({ user_id: userFilter, agent_id: id.agent_id, run_id: id.run_id }).toString();
-  const [mems, storage] = await Promise.all([api(`/api/memories?${q}`), api("/api/storage/overview")]);
+  const [mems, storage, files] = await Promise.all([
+    api(`/api/memories?${q}`),
+    api("/api/storage/overview"),
+    api(`/api/files?user_id=${encodeURIComponent(userFilter)}`),
+  ]);
   state.memories = mems;
   state.storeData = storage;
+  state.filesData = files;
   renderStoreStats();
   renderStoreExplorer();
 }
@@ -1013,7 +1044,169 @@ function renderStoreStats() {
     <span class="pill pill-episodic">Episodic: ${(m.episodic || []).length}</span>
     <span class="pill pill-semantic">Semantic: ${(m.semantic || []).length - superseded} active${superseded ? `, ${superseded} superseded` : ""}</span>
     <span class="pill pill-procedural">Procedural: ${(m.procedural || []).length}</span>
+    <span class="pill pill-storage">Files: ${((state.filesData || {}).files || []).length}</span>
     <span class="pill pill-storage">${escapeHtml(stats.label || stats.backend || "store")}: ${stats.object_count || 0} objects (${stats.total_bytes || 0} B)</span>`;
+}
+
+// ---------------- Files (object store) ----------------
+function fileUser() {
+  return $("store-filter-user").value.trim() || getIdentity().user_id;
+}
+
+function fmtBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+async function refreshFiles() {
+  state.filesData = await api(`/api/files?user_id=${encodeURIComponent(fileUser())}`);
+  renderStoreStats();
+  if (state.storeTab === "files") renderStoreExplorer();
+}
+
+async function uploadFiles(fileList, overwrite = false) {
+  const uid = fileUser();
+  let ok = 0;
+  for (const file of fileList) {
+    const form = new FormData();
+    form.append("file", file);
+    form.append("user_id", uid);
+    form.append("overwrite", overwrite ? "true" : "false");
+    const res = await fetch("/api/files/upload", { method: "POST", headers: authHeaders(), body: form });
+    if (res.status === 409 && confirm(`${file.name} already exists. Replace it?`)) {
+      await uploadFiles([file], true);
+      ok += 1;
+      continue;
+    }
+    if (!res.ok) {
+      let detail = await res.text();
+      try { detail = JSON.parse(detail).detail; } catch (_) {}
+      showToast(`${file.name}: ${detail}`, "error");
+      continue;
+    }
+    ok += 1;
+  }
+  if (ok) showToast(`Uploaded ${ok} file(s) to the object store.`);
+  await refreshFiles();
+}
+
+async function downloadFile(name) {
+  const q = new URLSearchParams({ user_id: fileUser(), name }).toString();
+  const res = await fetch(`/api/files/download?${q}`, { headers: authHeaders() });
+  if (!res.ok) throw new ApiError(res.status, await res.text());
+  const blob = await res.blob();
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = name.split("/").pop();
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+function renderFilesTab(container, search) {
+  const data = state.filesData;
+  if (!data) {
+    container.innerHTML = '<div class="empty-state"><span class="spinner"></span> Loading files…</div>';
+    refreshFiles().catch((err) => showToast(err.message, "error"));
+    return;
+  }
+  const files = data.files.filter((f) => !search || f.name.toLowerCase().includes(search));
+  container.innerHTML = `
+    <div class="drop-zone" id="file-drop" tabindex="0">
+      <strong>Drop files here</strong> or <label class="link-btn">browse<input type="file" id="file-input" multiple hidden /></label>
+      <div class="small muted">${escapeHtml(data.allowed_extensions.join(" "))} • up to ${data.max_upload_mb} MB • user <code>${escapeHtml(data.user_id)}</code></div>
+    </div>
+    <div class="row-gap" style="margin:10px 0">
+      <input id="new-file-name" type="text" placeholder="New file name, e.g. notes/plan.md or summary.docx" style="flex:1" />
+      <button class="btn btn-xs" id="btn-new-file" type="button">Create from text</button>
+    </div>
+    <textarea id="new-file-content" rows="3" class="hidden" placeholder="File content…"></textarea>
+    ${files.length ? files.map((f, i) => `
+      <div class="mem-item file-row" data-fidx="${i}">
+        <div class="row-gap" style="justify-content:space-between">
+          <span><strong>${escapeHtml(f.name)}</strong></span>
+          <span class="small muted">${fmtBytes(f.size_bytes)} • ${escapeHtml(f.content_type.split(";")[0])} • ${escapeHtml(f.updated_at.slice(0, 19).replace("T", " "))}</span>
+        </div>
+        <div class="row-gap" style="margin-top:6px">
+          <button class="btn btn-xs" data-fact="view" type="button">View text</button>
+          <button class="btn btn-xs" data-fact="download" type="button">Download</button>
+          <button class="btn btn-xs btn-warn" data-fact="delete" type="button">Delete</button>
+        </div>
+      </div>`).join("") : '<div class="empty-state">No files yet. Upload one, or ask the agent to create one.</div>'}
+    ${data.trash.length ? `<h4 class="small muted" style="margin:14px 0 6px">Trash (${data.trash.length})</h4>` + data.trash.map((t, i) => `
+      <div class="mem-item trash-row" data-tidx="${i}">
+        <span class="mem-text">${escapeHtml(t.original_name)}</span>
+        <span class="small muted"> • deleted ${escapeHtml(t.deleted_at.slice(0, 15))} • ${fmtBytes(t.size_bytes)}</span>
+        <div class="row-gap" style="margin-top:6px">
+          <button class="btn btn-xs" data-tact="restore" type="button">Restore</button>
+          <button class="btn btn-xs btn-warn" data-tact="purge" type="button">Delete forever</button>
+        </div>
+      </div>`).join("") : ""}`;
+
+  const drop = $("file-drop");
+  $("file-input").addEventListener("change", (e) => withBusy(null, () => uploadFiles(e.target.files)));
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => {
+    e.preventDefault();
+    drop.classList.remove("over");
+    withBusy(null, () => uploadFiles(e.dataTransfer.files));
+  });
+
+  on("btn-new-file", "click", (e) => {
+    const ta = $("new-file-content");
+    if (ta.classList.contains("hidden")) {
+      ta.classList.remove("hidden");
+      ta.focus();
+      e.currentTarget.textContent = "Save file";
+      return;
+    }
+    withBusy(e.currentTarget, async () => {
+      const name = $("new-file-name").value.trim();
+      if (!name) throw new Error("Enter a file name with an extension (.txt, .md, .csv, .json, .docx).");
+      await api("/api/files/create", { method: "POST", body: JSON.stringify({ user_id: fileUser(), name, content: ta.value }) });
+      showToast(`Created ${name}.`);
+      await refreshFiles();
+    });
+  });
+
+  container.querySelectorAll(".file-row").forEach((row) => {
+    const f = files[parseInt(row.dataset.fidx, 10)];
+    row.querySelector('[data-fact="view"]').addEventListener("click", (e) =>
+      withBusy(e.currentTarget, async () => {
+        const q = new URLSearchParams({ user_id: fileUser(), name: f.name }).toString();
+        const res = await api(`/api/files/text?${q}`);
+        $("store-json-preview").textContent =
+          `${res.name} — ${res.total_chars} chars${res.pages ? `, ${res.pages} pages` : ""}${res.truncated ? " (first part shown)" : ""}\n\n${res.text || res.note || "(no text)"}`;
+      })
+    );
+    row.querySelector('[data-fact="download"]').addEventListener("click", (e) => withBusy(e.currentTarget, () => downloadFile(f.name)));
+    row.querySelector('[data-fact="delete"]').addEventListener("click", (e) =>
+      withBusy(e.currentTarget, async () => {
+        if (!confirm(`Move ${f.name} to trash?`)) return;
+        await api(`/api/files?${new URLSearchParams({ user_id: fileUser(), name: f.name })}`, { method: "DELETE" });
+        showToast(`Moved ${f.name} to trash.`);
+        await refreshFiles();
+      })
+    );
+  });
+  container.querySelectorAll(".trash-row").forEach((row) => {
+    const t = data.trash[parseInt(row.dataset.tidx, 10)];
+    row.querySelector('[data-tact="restore"]').addEventListener("click", (e) =>
+      withBusy(e.currentTarget, async () => {
+        await api("/api/files/restore", { method: "POST", body: JSON.stringify({ user_id: fileUser(), trash_name: t.trash_name }) });
+        showToast(`Restored ${t.original_name}.`);
+        await refreshFiles();
+      })
+    );
+    row.querySelector('[data-tact="purge"]').addEventListener("click", (e) =>
+      withBusy(e.currentTarget, async () => {
+        if (!confirm(`Permanently delete ${t.original_name}? This cannot be undone.`)) return;
+        await api(`/api/files/trash?${new URLSearchParams({ user_id: fileUser(), trash_name: t.trash_name })}`, { method: "DELETE" });
+        await refreshFiles();
+      })
+    );
+  });
 }
 
 function renderStoreExplorer() {
@@ -1021,6 +1214,11 @@ function renderStoreExplorer() {
   const tab = state.storeTab;
   const search = $("store-search-query").value.trim().toLowerCase();
   const m = state.memories || {};
+
+  if (tab === "files") {
+    renderFilesTab(container, search);
+    return;
+  }
 
   if (tab === "objects") {
     const objs = (state.storeData.objects || []).filter((o) => !search || o.key.toLowerCase().includes(search));

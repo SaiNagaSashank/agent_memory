@@ -31,6 +31,34 @@ class LLMResponse:
     provider: str = ""
     latency_ms: float = 0.0
     raw: dict[str, Any] = field(default_factory=dict)
+    # [{"id": str, "name": str, "arguments": dict}] when the model asked to call tools.
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _parse_args(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(clean_json_text(str(raw or "{}")) or "{}")
+    except json.JSONDecodeError:
+        return {"__invalid_json__": str(raw)[:500]}
+    return parsed if isinstance(parsed, dict) else {"value": parsed}
+
+
+def _ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert OpenAI-format tool messages to Ollama's /api/chat format."""
+    out = []
+    for m in messages:
+        m = dict(m)
+        if m.get("tool_calls"):
+            m["tool_calls"] = [
+                {"function": {"name": tc["function"]["name"], "arguments": _parse_args(tc["function"].get("arguments"))}}
+                for tc in m["tool_calls"]
+            ]
+        if m.get("role") == "tool":
+            m = {"role": "tool", "content": m.get("content", ""), **({"tool_name": m["name"]} if m.get("name") else {})}
+        out.append(m)
+    return out
 
 
 def split_thinking(text: str, explicit_reasoning: str = "") -> tuple[str, str]:
@@ -142,6 +170,7 @@ class UnifiedLLMClient:
         temperature_override: float | None = None,
         max_tokens_override: int | None = None,
         force_json: bool = False,
+        tools: list[dict[str, Any]] | None = None,
     ) -> LLMResponse:
         t0 = time.perf_counter()
         temperature = (
@@ -160,6 +189,7 @@ class UnifiedLLMClient:
                     response_format=response_format,
                     force_json=force_json,
                     started_at=t0,
+                    tools=tools,
                 )
             )
 
@@ -171,6 +201,7 @@ class UnifiedLLMClient:
                 response_format=response_format,
                 force_json=force_json,
                 started_at=t0,
+                tools=tools,
             )
         )
 
@@ -183,12 +214,13 @@ class UnifiedLLMClient:
         response_format: dict[str, Any] | None,
         force_json: bool,
         started_at: float,
+        tools: list[dict[str, Any]] | None = None,
     ) -> LLMResponse:
         root = _ollama_root_url(self.config.base_url)
         think_flag = self.config.thinking_mode != "off"
         payload: dict[str, Any] = {
             "model": self.config.model_id,
-            "messages": messages,
+            "messages": _ollama_messages(messages),
             "stream": False,
             "keep_alive": "30m",
             "think": think_flag,
@@ -206,6 +238,8 @@ class UnifiedLLMClient:
         if want_json:
             payload["format"] = "json"
             payload["think"] = False
+        if tools:
+            payload["tools"] = tools
 
         with httpx.Client(timeout=self.timeout_seconds) as client:
             resp = client.post(f"{root}/api/chat", json=payload)
@@ -225,6 +259,11 @@ class UnifiedLLMClient:
 
         p_tok = int(data.get("prompt_eval_count") or 0)
         c_tok = int(data.get("eval_count") or 0)
+        tool_calls = [
+            {"id": f"call_{i}_{int(time.time() * 1000)}", "name": (tc.get("function") or {}).get("name", ""),
+             "arguments": _parse_args((tc.get("function") or {}).get("arguments"))}
+            for i, tc in enumerate(msg.get("tool_calls") or [])
+        ]
         return LLMResponse(
             content=content,
             reasoning=reasoning,
@@ -235,6 +274,7 @@ class UnifiedLLMClient:
             provider="ollama",
             latency_ms=round((time.perf_counter() - started_at) * 1000, 2),
             raw={"done_reason": data.get("done_reason"), "num_ctx": self.config.num_ctx},
+            tool_calls=tool_calls,
         )
 
     def _chat_openai_compatible(
@@ -246,6 +286,7 @@ class UnifiedLLMClient:
         response_format: dict[str, Any] | None,
         force_json: bool,
         started_at: float,
+        tools: list[dict[str, Any]] | None = None,
     ) -> LLMResponse:
         assert self._openai_client is not None
         kwargs: dict[str, Any] = {
@@ -263,6 +304,8 @@ class UnifiedLLMClient:
             kwargs["response_format"] = response_format
         elif force_json:
             kwargs["response_format"] = {"type": "json_object"}
+        if tools:
+            kwargs["tools"] = tools
 
         if (
             self.config.provider == "bedrock_mantle"
@@ -294,7 +337,13 @@ class UnifiedLLMClient:
         p_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
         c_tok = int(getattr(usage, "completion_tokens", 0) or 0)
         t_tok = int(getattr(usage, "total_tokens", p_tok + c_tok) or (p_tok + c_tok))
+        tool_calls = [
+            {"id": tc.id, "name": tc.function.name, "arguments": _parse_args(tc.function.arguments)}
+            for tc in (getattr(choice, "tool_calls", None) or [])
+            if getattr(tc, "function", None) is not None
+        ]
         return LLMResponse(
+            tool_calls=tool_calls,
             content=content,
             reasoning=reasoning,
             prompt_tokens=p_tok,

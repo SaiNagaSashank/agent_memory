@@ -290,6 +290,15 @@ class ProceduralMemoryConfig(BaseModel):
         return _migrate_legacy_prompt(str(v or ""), DEFAULT_PROCEDURAL_PROMPT)
 
 
+class ToolsConfig(BaseModel):
+    """Agent tool use (file management in the object store)."""
+
+    files_enabled: bool = True
+    max_tool_rounds: int = Field(default=4, ge=1, le=10)
+    read_max_chars: int = Field(default=6000, ge=500, le=100000)
+    max_upload_mb: int = Field(default=25, ge=1, le=500)
+
+
 class WritebackConfig(BaseModel):
     """How long-term memory extraction runs relative to the chat reply."""
 
@@ -352,6 +361,7 @@ class MemorySystemConfig(BaseModel):
     semantic: SemanticMemoryConfig = Field(default_factory=SemanticMemoryConfig)
     procedural: ProceduralMemoryConfig = Field(default_factory=ProceduralMemoryConfig)
     writeback: WritebackConfig = Field(default_factory=WritebackConfig)
+    tools: ToolsConfig = Field(default_factory=ToolsConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
 

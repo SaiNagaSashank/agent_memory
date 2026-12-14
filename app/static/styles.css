@@ -584,3 +584,17 @@ textarea { resize: vertical; font-family: inherit; }
 .infra-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
 .infra-item { background: #faf9f8; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 12px; }
 .infra-item strong { display: block; margin-bottom: 3px; }
+
+/* ---------------- Files & tool calls ---------------- */
+.drop-zone {
+  border: 1.5px dashed var(--border); border-radius: 10px; padding: 16px; text-align: center;
+  background: var(--panel-2); color: var(--text); font-size: 13px;
+}
+.drop-zone .muted { color: var(--muted); }
+.drop-zone.over { border-color: var(--storage); background: var(--primary-soft, var(--panel-2)); }
+.link-btn { color: var(--primary); cursor: pointer; text-decoration: underline; }
+.file-row { border-left-color: var(--storage); }
+.trash-row { opacity: 0.75; border-left-color: var(--muted); }
+.tool-log { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.tool-row { color: var(--muted); }
+.tool-row.failed { color: var(--warn); }

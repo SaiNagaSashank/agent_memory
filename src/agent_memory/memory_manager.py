@@ -22,6 +22,7 @@ from mem0 import Memory
 
 from agent_memory.config import MemorySystemConfig, load_env_settings
 from agent_memory.event_bus import EventBus
+from agent_memory.files import FileService
 from agent_memory.llm_client import ResilientMem0LLM, UnifiedLLMClient, clean_json_text
 from agent_memory.storage import ObjectStoreBackend, create_object_store
 from agent_memory.config import StorageConfig
@@ -146,6 +147,8 @@ class CognitiveMemoryManager:
         self.event_bus.set_object_store(self.object_store)
         self.working = create_working_store(config.storage, self.env_settings)
         self.budget_allocator = ContextBudgetAllocator()
+        self.files = FileService(self.object_store, self.event_bus,
+                                 max_upload_bytes=config.tools.max_upload_mb * 1024 * 1024)
         self.writeback = WritebackQueue(
             self.event_bus,
             max_queue=config.writeback.max_queue,
@@ -207,6 +210,8 @@ class CognitiveMemoryManager:
                 self.object_store.flush()
                 self.object_store = create_object_store(new_config.storage, self.env_settings)
                 self.event_bus.set_object_store(self.object_store)
+                self.files.store = self.object_store
+            self.files.max_upload_bytes = new_config.tools.max_upload_mb * 1024 * 1024
             if (
                 new_config.storage.working_db_path != old.storage.working_db_path
                 or new_config.storage.working_backend != old.storage.working_backend

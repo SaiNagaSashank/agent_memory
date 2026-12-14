@@ -9,7 +9,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from urllib.parse import quote
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -30,6 +32,7 @@ from agent_memory.config import (  # noqa: E402
     save_runtime_config,
 )
 from agent_memory.event_bus import EventBus  # noqa: E402
+from agent_memory.files import ALLOWED_EXTS, CONTENT_TYPES, FileError, FileExists, FileNotFound  # noqa: E402
 from agent_memory.llm_client import (  # noqa: E402
     discover_ollama_models,
     discover_openai_models,
@@ -52,6 +55,7 @@ class ChatRequest(BaseModel):
     enabled_layers: dict[str, bool] = Field(default_factory=lambda: dict(ALL_LAYERS_ON))
     scratchpad_update: dict[str, Any] | None = None
     auto_extract: bool = True
+    use_tools: bool | None = None  # None = use config.tools.files_enabled
 
 
 class AblationRequest(BaseModel):
@@ -97,6 +101,19 @@ class ScratchpadRequest(BaseModel):
 class ScenarioStepRequest(BaseModel):
     step_index: int
     enabled_layers: dict[str, bool] | None = None
+
+
+class FileCreateRequest(BaseModel):
+    user_id: str = "demo_engineer"
+    name: str = Field(min_length=1, max_length=600)
+    content: str = Field(max_length=2_000_000)
+    overwrite: bool = False
+
+
+class FileRestoreRequest(BaseModel):
+    user_id: str = "demo_engineer"
+    trash_name: str = Field(min_length=1, max_length=800)
+    overwrite: bool = False
 
 
 class ModelDiscoveryRequest(BaseModel):
@@ -322,6 +339,7 @@ def create_app(
                 scratchpad_update=req.scratchpad_update,
                 auto_extract=req.auto_extract,
                 mutate_memory=True,
+                use_tools=req.use_tools,
             )
         except (HTTPException, WritebackBackpressureError):
             raise
@@ -448,6 +466,100 @@ def create_app(
         mgr().reset_working(req.user_id, req.run_id, clear_scratchpad=req.clear_scratchpad)
         return {"status": "reset", "user_id": req.user_id, "run_id": req.run_id}
 
+    # ---------------- user files (object store) ----------------
+
+    def _file_call(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except FileNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileExists as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except FileError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/files")
+    def list_files(user_id: str = Query(...), folder: str = Query(""), p: Principal = Depends(principal)) -> dict[str, Any]:
+        authorize(p, user_id=user_id)
+        files = _file_call(mgr().files.list, user_id, folder)
+        return {
+            "user_id": user_id,
+            "files": [f.to_dict() for f in files],
+            "trash": _file_call(mgr().files.list_trash, user_id),
+            "max_upload_mb": mgr().config.tools.max_upload_mb,
+            "allowed_extensions": sorted(ALLOWED_EXTS),
+        }
+
+    @app.post("/api/files/upload")
+    async def upload_file(
+        file: UploadFile = File(...),
+        user_id: str = Form(...),
+        name: str = Form(""),
+        overwrite: bool = Form(False),
+        p: Principal = Depends(principal),
+    ) -> dict[str, Any]:
+        authorize(p, user_id=user_id)
+        limit = mgr().files.max_upload_bytes
+        data = await file.read(limit + 1)  # read at most limit+1 bytes so huge uploads are rejected early
+        await file.close()
+        if len(data) > limit:
+            raise HTTPException(status_code=413, detail=f"File exceeds the {limit // (1024 * 1024)} MB limit.")
+        target = name.strip() or (file.filename or "")
+        info = await asyncio.to_thread(_file_call, mgr().files.save, user_id, target, data,
+                                       overwrite=overwrite, source="upload")
+        return {"file": info.to_dict()}
+
+    @app.post("/api/files/create")
+    def create_file(req: FileCreateRequest, p: Principal = Depends(principal)) -> dict[str, Any]:
+        authorize(p, user_id=req.user_id)
+        info = _file_call(mgr().files.create_document, req.user_id, req.name, req.content,
+                          overwrite=req.overwrite, source="manual")
+        return {"file": info.to_dict()}
+
+    @app.get("/api/files/download")
+    def download_file(user_id: str = Query(...), name: str = Query(...), p: Principal = Depends(principal)) -> Response:
+        authorize(p, user_id=user_id)
+        clean, data = _file_call(mgr().files.read_bytes, user_id, name)
+        filename = clean.rsplit("/", 1)[-1]
+        return Response(
+            content=data,
+            media_type=CONTENT_TYPES.get("." + filename.rsplit(".", 1)[-1].lower(), "application/octet-stream"),
+            headers={
+                # Always download, never render: stored files are untrusted content.
+                "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox",
+                "Cache-Control": "private, no-store",
+            },
+        )
+
+    @app.get("/api/files/text")
+    def read_file_text(
+        user_id: str = Query(...),
+        name: str = Query(...),
+        offset: int = Query(0, ge=0),
+        max_chars: int = Query(20000, ge=100, le=200000),
+        p: Principal = Depends(principal),
+    ) -> dict[str, Any]:
+        authorize(p, user_id=user_id)
+        return _file_call(mgr().files.read_text, user_id, name, offset=offset, max_chars=max_chars)
+
+    @app.delete("/api/files")
+    def delete_file(user_id: str = Query(...), name: str = Query(...), p: Principal = Depends(principal)) -> dict[str, Any]:
+        authorize(p, user_id=user_id)
+        return _file_call(mgr().files.delete, user_id, name, source="user")
+
+    @app.post("/api/files/restore")
+    def restore_file(req: FileRestoreRequest, p: Principal = Depends(principal)) -> dict[str, Any]:
+        authorize(p, user_id=req.user_id)
+        info = _file_call(mgr().files.restore, req.user_id, req.trash_name, overwrite=req.overwrite)
+        return {"file": info.to_dict()}
+
+    @app.delete("/api/files/trash")
+    def purge_file(user_id: str = Query(...), trash_name: str = Query(...), p: Principal = Depends(principal)) -> dict[str, Any]:
+        authorize(p, user_id=user_id)
+        return {"purged": _file_call(mgr().files.purge, user_id, trash_name)}
+
     # ---------------- background writeback ----------------
 
     def _visible_job(job: Any, p: Principal) -> bool:
@@ -539,6 +651,9 @@ def create_app(
         store = mgr().object_store
         if key.endswith(".jsonl"):
             return {"key": key, "records": store.read_jsonl(key, limit=200)}
+        if not key.endswith(".json"):
+            # Binary/user files are served by /api/files/download with safe headers.
+            return {"key": key, "binary": True, "note": "Not a JSON object. Download it from the Files tab."}
         try:
             data = store.get_json(key)
         except ValueError as exc:

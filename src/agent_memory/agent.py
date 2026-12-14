@@ -9,8 +9,12 @@ from typing import Any
 
 from agent_memory.event_bus import EventBus
 from agent_memory.memory_manager import CognitiveMemoryManager
+from agent_memory.llm_client import LLMResponse, UnifiedLLMClient
 from agent_memory.observability import ObservabilityManager
+from agent_memory.tools import FILE_TOOL_INSTRUCTIONS, FileTools, file_tool_schemas
 from agent_memory.working_memory import WorkingTurn
+
+_READ_ONLY_TOOLS = {"list_files", "read_file"}
 
 _BASE_SYSTEM_PROMPT = (
     "You are an intelligent assistant equipped with a 4-part cognitive memory system "
@@ -45,9 +49,13 @@ class MemoryAgent:
         scratchpad_update: dict[str, Any] | None = None,
         auto_extract: bool = True,
         mutate_memory: bool = True,
+        use_tools: bool | None = None,
     ) -> dict[str, Any]:
         trace_group_id = uuid.uuid4().hex[:12]
         t_start = time.perf_counter()
+        if use_tools is None:
+            use_tools = self.manager.config.tools.files_enabled
+        system_prompt = _BASE_SYSTEM_PROMPT + ("\n\n" + FILE_TOOL_INSTRUCTIONS if use_tools else "")
 
         self.event_bus.emit(
             "turn_received",
@@ -142,7 +150,7 @@ class MemoryAgent:
                     budget_cfg=cfg.context_budget,
                     max_output_tokens=chat_llm.config.max_output_tokens,
                     layer_caps=layer_caps,
-                    system_text=_BASE_SYSTEM_PROMPT,
+                    system_text=system_prompt,
                     user_query=message,
                     sections_items={
                         "procedural": procedural_lines,
@@ -169,6 +177,7 @@ class MemoryAgent:
                 section_order=cfg.context_budget.prompt_section_order,
                 trimmed_sections=trimmed_sections,
                 user_message=message,
+                system_prompt=system_prompt,
             )
 
             self.event_bus.emit(
@@ -181,8 +190,18 @@ class MemoryAgent:
                 run_id=run_id,
             )
 
+            remaining_tokens = max(0, budget_report["available_input_tokens"] - budget_report["used_input_tokens"])
             with self.observability.span("llm_generate", span_type="LLM") as llm_span:
-                llm_resp = chat_llm.chat(assembled_messages)
+                llm_resp, tool_log = self._generate_with_tools(
+                    chat_llm,
+                    assembled_messages,
+                    tools_enabled=use_tools,
+                    read_only=not mutate_memory,
+                    user_id=user_id,
+                    run_id=run_id,
+                    remaining_tokens=remaining_tokens,
+                    trace_group_id=trace_group_id,
+                )
                 if llm_span is not None:
                     llm_span.set_outputs(
                         {
@@ -190,8 +209,13 @@ class MemoryAgent:
                             "prompt_tokens": llm_resp.prompt_tokens,
                             "completion_tokens": llm_resp.completion_tokens,
                             "model": llm_resp.model,
+                            "tool_calls": tool_log,
                         }
                     )
+            # What Working/long-term memory sees: the reply plus what the agent did to files.
+            memory_reply = llm_resp.content
+            if tool_log:
+                memory_reply += "\n[File actions: " + "; ".join(t["summary"] for t in tool_log) + "]"
 
             self.event_bus.emit(
                 "llm_completed",
@@ -218,7 +242,7 @@ class MemoryAgent:
                     user_id=user_id,
                     run_id=run_id,
                     user_message=message,
-                    assistant_message=llm_resp.content,
+                    assistant_message=memory_reply,
                     trace_group_id=trace_group_id,
                 )
                 mutations["working_evicted"] = [t.to_dict() for t in evicted]
@@ -230,7 +254,7 @@ class MemoryAgent:
                             agent_id=agent_id,
                             run_id=run_id,
                             user_message=message,
-                            assistant_message=llm_resp.content,
+                            assistant_message=memory_reply,
                             evicted_turns=evicted,
                             auto_extract=auto_extract,
                             trace_group_id=trace_group_id,
@@ -317,9 +341,94 @@ class MemoryAgent:
             "budget_report": budget_report,
             "retrieved": retrieved,
             "mutations": mutations,
+            "tool_calls": tool_log,
             "writeback": writeback_job,
             "assembled_prompt": assembled_messages,
         }
+
+    def _generate_with_tools(
+        self,
+        chat_llm: UnifiedLLMClient,
+        messages: list[dict[str, Any]],
+        *,
+        tools_enabled: bool,
+        read_only: bool,
+        user_id: str,
+        run_id: str,
+        remaining_tokens: int,
+        trace_group_id: str,
+    ) -> tuple[LLMResponse, list[dict[str, Any]]]:
+        """Call the LLM, executing file tool calls until it returns a final answer."""
+        cfg = self.manager.config.tools
+        if not tools_enabled:
+            return chat_llm.chat(messages), []
+
+        schemas = [s for s in file_tool_schemas() if not read_only or s["function"]["name"] in _READ_ONLY_TOOLS]
+        # Keep file text inside what's left of the context window (~3 chars per token, 60% share).
+        read_chars = max(500, min(cfg.read_max_chars, int(remaining_tokens * 3 * 0.6)))
+        tools = FileTools(self.manager.files, user_id=user_id, read_max_chars=read_chars)
+        convo = list(messages)
+        log: list[dict[str, Any]] = []
+        totals = {"prompt": 0, "completion": 0, "latency": 0.0}
+
+        resp: LLMResponse | None = None
+        for round_idx in range(cfg.max_tool_rounds + 1):
+            last_round = round_idx == cfg.max_tool_rounds
+            try:
+                resp = chat_llm.chat(convo, tools=None if last_round else schemas)
+            except Exception as exc:
+                if round_idx == 0 and "tool" in str(exc).lower():
+                    # Provider/model rejects tool definitions: answer without tools.
+                    self.event_bus.emit("tools_unsupported", "llm", f"Model rejected tools; answering without them: {exc}",
+                                        status="failed", trace_group_id=trace_group_id, user_id=user_id, run_id=run_id)
+                    resp = chat_llm.chat(convo)
+                    break
+                raise
+            totals["prompt"] += resp.prompt_tokens
+            totals["completion"] += resp.completion_tokens
+            totals["latency"] += resp.latency_ms
+            if not resp.tool_calls:
+                break
+
+            convo.append({
+                "role": "assistant",
+                "content": resp.content or "",
+                "tool_calls": [
+                    {"id": tc["id"], "type": "function",
+                     "function": {"name": tc["name"], "arguments": json.dumps(tc["arguments"], ensure_ascii=False)}}
+                    for tc in resp.tool_calls
+                ],
+            })
+            for tc in resp.tool_calls:
+                t0 = time.perf_counter()
+                if read_only and tc["name"] not in _READ_ONLY_TOOLS:
+                    result = {"ok": False, "error": "This is a read-only turn; file changes are disabled."}
+                else:
+                    result = tools.execute(tc["name"], tc["arguments"])
+                summary = FileTools.summarize(tc["name"], tc["arguments"], result)
+                entry = {
+                    "tool": tc["name"],
+                    "arguments": {k: (v if not isinstance(v, str) or len(v) < 300 else v[:300] + "…")
+                                  for k, v in tc["arguments"].items()},
+                    "ok": bool(result.get("ok")),
+                    "summary": summary,
+                    "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
+                }
+                log.append(entry)
+                self.event_bus.emit("tool_call", "llm", summary, status="completed" if entry["ok"] else "failed",
+                                    trace_group_id=trace_group_id, user_id=user_id, run_id=run_id,
+                                    duration_ms=entry["duration_ms"], payload=entry)
+                convo.append({"role": "tool", "tool_call_id": tc["id"], "name": tc["name"],
+                              "content": FileTools.to_message_content(result)})
+
+        assert resp is not None
+        resp.prompt_tokens = totals["prompt"] or resp.prompt_tokens
+        resp.completion_tokens = totals["completion"] or resp.completion_tokens
+        resp.total_tokens = resp.prompt_tokens + resp.completion_tokens
+        resp.latency_ms = round(totals["latency"] or resp.latency_ms, 2)
+        if not resp.content.strip() and log:
+            resp.content = "Done: " + "; ".join(t["summary"] for t in log)
+        return resp, log
 
     @staticmethod
     def _assemble_messages(
@@ -327,6 +436,7 @@ class MemoryAgent:
         section_order: list[str],
         trimmed_sections: dict[str, list[str]],
         user_message: str,
+        system_prompt: str = _BASE_SYSTEM_PROMPT,
     ) -> list[dict[str, str]]:
         titles = {
             "procedural": "## Procedural Memory (Active Rules & SOPs)",
@@ -334,7 +444,7 @@ class MemoryAgent:
             "episodic": "## Episodic Memory (Relevant Past Experiences)",
             "working": "## Working Memory (Active Scratchpad & Recent Turns)",
         }
-        blocks = [_BASE_SYSTEM_PROMPT]
+        blocks = [system_prompt]
         for layer in section_order:
             items = trimmed_sections.get(layer) or []
             if items:

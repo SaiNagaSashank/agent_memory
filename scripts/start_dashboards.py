@@ -18,6 +18,51 @@ if str(SRC_DIR) not in sys.path:
 from agent_memory.config import DEFAULT_DATA_DIR, load_env_settings  # noqa: E402
 
 
+def _kill_children_with_launcher() -> None:
+    """On Windows, put this process in a job object that kills all children when it exits.
+
+    Without this, closing the terminal or killing the launcher leaves MLflow/uvicorn
+    running and the next start fails with "port already in use".
+    """
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_ulonglong) for n in (
+            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+    class BASIC_LIMIT(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class EXTENDED_LIMIT(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BASIC_LIMIT), ("IoInfo", IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        return
+    info = EXTENDED_LIMIT()
+    info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))  # 9 = ExtendedLimitInformation
+    kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())
+    # Keep the handle open for the life of the process; children inherit job membership.
+    globals()["_JOB_HANDLE"] = job
+
+
 def _port_free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         try:
@@ -113,6 +158,7 @@ def main() -> int:
     child_env = os.environ.copy()
     child_env["PYTHONPATH"] = f"{SRC_DIR}{os.pathsep}{ROOT_DIR}"
 
+    _kill_children_with_launcher()
     print("Starting MLflow 3 Tracking Server on http://127.0.0.1:5000 ...")
     mlflow_proc = subprocess.Popen(mlflow_cmd, cwd=str(ROOT_DIR), env=child_env)
     time.sleep(2.0)

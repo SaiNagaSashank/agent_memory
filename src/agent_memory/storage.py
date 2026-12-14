@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import mimetypes
 import threading
 import time
 import uuid
@@ -25,6 +26,11 @@ class StoredObjectMeta:
     updated_at: str
     etag: str
     backend: str
+    content_type: str = ""
+
+
+def _guess_type(key: str) -> str:
+    return mimetypes.guess_type(key)[0] or "application/octet-stream"
 
 
 class ObjectStoreBackend(ABC):
@@ -59,6 +65,28 @@ class ObjectStoreBackend(ABC):
     @abstractmethod
     def get_stats(self) -> dict[str, Any]:
         """Return summary statistics for the active storage backend."""
+
+    @abstractmethod
+    def put_bytes(self, key: str, data: bytes, content_type: str = "") -> StoredObjectMeta:
+        """Store raw bytes (any file type) under ``key``."""
+
+    @abstractmethod
+    def get_bytes(self, key: str) -> bytes | None:
+        """Load raw bytes from ``key`` or return ``None`` if missing."""
+
+    def head(self, key: str) -> StoredObjectMeta | None:
+        """Metadata for one object, or ``None`` if it doesn't exist."""
+        clean = key.lstrip("/")
+        for meta in self.list_objects(clean):
+            if meta.key == clean:
+                return meta
+        return None
+
+    def copy_object(self, src_key: str, dst_key: str) -> StoredObjectMeta:
+        data = self.get_bytes(src_key)
+        if data is None:
+            raise KeyError(src_key)
+        return self.put_bytes(dst_key, data, _guess_type(src_key))
 
     def flush(self) -> None:
         """Persist any buffered writes. No-op for unbuffered backends."""
@@ -112,6 +140,35 @@ class LocalObjectStore(ObjectStoreBackend):
             return None
         return json.loads(target.read_text(encoding="utf-8"))
 
+    def put_bytes(self, key: str, data: bytes, content_type: str = "") -> StoredObjectMeta:
+        target = self._resolve_key(key)
+        with self._lock:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(target.suffix + ".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(target)
+        meta = self._meta_for_bytes(key, data)
+        meta.content_type = content_type or _guess_type(key)
+        return meta
+
+    def get_bytes(self, key: str) -> bytes | None:
+        target = self._resolve_key(key)
+        return target.read_bytes() if target.is_file() else None
+
+    def head(self, key: str) -> StoredObjectMeta | None:
+        target = self._resolve_key(key)
+        if not target.is_file():
+            return None
+        stat = target.stat()
+        return StoredObjectMeta(
+            key=key.lstrip("/").replace("\\", "/"),
+            size_bytes=stat.st_size,
+            updated_at=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+            etag="",
+            backend=self.backend_name,
+            content_type=_guess_type(key),
+        )
+
     def append_jsonl(self, key: str, record: dict[str, Any]) -> StoredObjectMeta:
         target = self._resolve_key(key)
         line = (json.dumps(record, ensure_ascii=False, default=str) + "\n").encode("utf-8")
@@ -157,9 +214,11 @@ class LocalObjectStore(ObjectStoreBackend):
             if clean_prefix and not rel.startswith(clean_prefix):
                 continue
             stat = path.stat()
-            data = path.read_bytes()
             ts = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
-            results.append(self._meta_for_bytes(rel, data, updated_at=ts))
+            # Etag from size+mtime: hashing every file on each listing is too slow once PDFs are stored.
+            etag = hashlib.sha256(f"{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:16]
+            results.append(StoredObjectMeta(key=rel, size_bytes=stat.st_size, updated_at=ts, etag=etag,
+                                            backend=self.backend_name, content_type=_guess_type(rel)))
         return results
 
     def delete_object(self, key: str) -> bool:
@@ -306,6 +365,43 @@ class S3ObjectStore(ObjectStoreBackend):
         body = json.dumps(payload, indent=2, ensure_ascii=False, default=str).encode("utf-8")
         return self._put_bytes(key, body, "application/json")
 
+    def put_bytes(self, key: str, data: bytes, content_type: str = "") -> StoredObjectMeta:
+        meta = self._put_bytes(key, data, content_type or _guess_type(key))
+        meta.content_type = content_type or _guess_type(key)
+        return meta
+
+    def get_bytes(self, key: str) -> bytes | None:
+        return self._get_bytes(key)
+
+    def head(self, key: str) -> StoredObjectMeta | None:
+        try:
+            resp = self._client.head_object(Bucket=self.bucket, Key=self._full_key(key))
+        except Exception as exc:
+            if _is_missing_key_error(exc) or "404" in str(exc):
+                return None
+            raise
+        lm = resp.get("LastModified")
+        return StoredObjectMeta(
+            key=key.lstrip("/"),
+            size_bytes=int(resp.get("ContentLength", 0)),
+            updated_at=lm.isoformat() if hasattr(lm, "isoformat") else datetime.now(timezone.utc).isoformat(),
+            etag=str(resp.get("ETag", "")).strip('"'),
+            backend=self.backend_name,
+            content_type=str(resp.get("ContentType") or _guess_type(key)),
+        )
+
+    def copy_object(self, src_key: str, dst_key: str) -> StoredObjectMeta:
+        # Server-side copy: the file bytes never pass through the app.
+        self._client.copy_object(
+            Bucket=self.bucket,
+            Key=self._full_key(dst_key),
+            CopySource={"Bucket": self.bucket, "Key": self._full_key(src_key)},
+        )
+        meta = self.head(dst_key)
+        if meta is None:
+            raise KeyError(dst_key)
+        return meta
+
     def get_json(self, key: str) -> Any | None:
         raw = self._get_bytes(key)
         return None if raw is None else json.loads(raw.decode("utf-8"))
@@ -386,13 +482,15 @@ class S3ObjectStore(ObjectStoreBackend):
             for obj in page.get("Contents", []):
                 lm = obj.get("LastModified")
                 ts = lm.isoformat() if hasattr(lm, "isoformat") else datetime.now(timezone.utc).isoformat()
+                rel = self._rel_key(obj["Key"])
                 items.append(
                     StoredObjectMeta(
-                        key=self._rel_key(obj["Key"]),
+                        key=rel,
                         size_bytes=int(obj.get("Size", 0)),
                         updated_at=ts,
                         etag=str(obj.get("ETag", "")).strip('"'),
                         backend=self.backend_name,
+                        content_type=_guess_type(rel),
                     )
                 )
         return items
