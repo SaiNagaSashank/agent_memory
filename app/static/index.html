@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Memory Studio • 4-Part Cognitive Memory</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ==================== LEFT SIDEBAR ==================== -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-logo">M0</div>
+        <div>
+          <div class="brand-title">Agent Memory</div>
+          <div class="brand-sub">Mem0 • 4 Cognitive Layers</div>
+        </div>
+      </div>
+
+      <div class="nav-section-label">Workspace</div>
+      <nav class="sidebar-nav" role="tablist">
+        <button class="nav-item active" data-page="chat">
+          <span class="nav-icon">💬</span>
+          <span>Chat Workspace</span>
+        </button>
+        <button class="nav-item" data-page="scenarios">
+          <span class="nav-icon">🧪</span>
+          <span>Scenarios &amp; Ablation</span>
+        </button>
+        <button class="nav-item" data-page="flow">
+          <span class="nav-icon">⚡</span>
+          <span>Live Data-Flow</span>
+          <span class="live-dot" id="sse-dot" title="Live SSE Stream"></span>
+        </button>
+        <button class="nav-item" data-page="store">
+          <span class="nav-icon">🗄️</span>
+          <span>Memory &amp; Store</span>
+        </button>
+
+        <div class="nav-section-label" style="margin-top:14px">Configuration</div>
+        <button class="nav-item" data-page="memory">
+          <span class="nav-icon">🎛️</span>
+          <span>Memory &amp; Context</span>
+        </button>
+        <button class="nav-item" data-page="models">
+          <span class="nav-icon">🔌</span>
+          <span>Models &amp; Storage</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-card">
+          <div class="status-row">
+            <span class="muted">Model</span>
+            <strong id="badge-model" class="truncate">Loading...</strong>
+          </div>
+          <div class="status-row">
+            <span class="muted">Context</span>
+            <strong id="badge-ctx">—</strong>
+          </div>
+          <div class="status-row">
+            <span class="muted">Storage</span>
+            <strong id="badge-storage">local</strong>
+          </div>
+        </div>
+        <a class="btn btn-outline btn-full" id="mlflow-link" href="http://127.0.0.1:5000" target="_blank" rel="noopener">
+          Open MLflow 3 Dashboard ↗
+        </a>
+      </div>
+    </aside>
+
+    <!-- ==================== MAIN CONTENT AREA ==================== -->
+    <main class="main-area">
+      <!-- Global Toast -->
+      <div id="toast-banner" class="toast hidden"></div>
+
+      <!-- ========== PAGE 1: CHAT WORKSPACE ========== -->
+      <section id="page-chat" class="page active page-chat-layout">
+        <header class="page-topbar">
+          <div class="identity-compact">
+            <label class="inline-tag">User <input id="input-user-id" type="text" value="demo_engineer" /></label>
+            <label class="inline-tag">Agent <input id="input-agent-id" type="text" value="memory_studio_agent" /></label>
+            <label class="inline-tag">Session <input id="input-run-id" type="text" value="session_1" /></label>
+          </div>
+          <div class="topbar-controls">
+            <div class="layer-pills">
+              <label class="layer-pill working"><input type="checkbox" id="ablate-working" checked /> Working</label>
+              <label class="layer-pill episodic"><input type="checkbox" id="ablate-episodic" checked /> Episodic</label>
+              <label class="layer-pill semantic"><input type="checkbox" id="ablate-semantic" checked /> Semantic</label>
+              <label class="layer-pill procedural"><input type="checkbox" id="ablate-procedural" checked /> Procedural</label>
+            </div>
+            <button class="btn btn-sm" id="btn-consolidate" title="Promote Working Memory into Episodic + Semantic">Consolidate</button>
+            <button class="btn btn-sm btn-warn" id="btn-reset-working" title="Clear short-term Working Memory only">New Session</button>
+            <button class="btn btn-sm btn-outline" id="btn-toggle-xray">Turn Context ▸</button>
+          </div>
+        </header>
+
+        <div class="chat-stage">
+          <div class="chat-column">
+            <div id="chat-messages" class="chat-feed">
+              <div class="welcome-card">
+                <h2>4-Part Cognitive Memory Chat</h2>
+                <p>Talk naturally to test <strong>Working</strong> (short-term buffer), <strong>Episodic</strong> (past session recall), <strong>Semantic</strong> (facts &amp; conflict updates), and <strong>Procedural</strong> (learned rules via <em>"From now on, always..."</em>).</p>
+                <div class="welcome-chips">
+                  <button class="chip-prompt" data-quick-prompt="I'm building a Python FastAPI service on AWS us-east-1 and prefer pytest.">Share Preferences (Semantic)</button>
+                  <button class="chip-prompt" data-quick-prompt="From now on, always start your answer with a 2-bullet TL;DR.">Teach a Rule (Procedural)</button>
+                  <button class="chip-prompt" data-quick-prompt="What do you remember about my stack, past incidents, and response rules?">Test Memory Recall</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="chat-composer-bar">
+              <div class="composer-box">
+                <textarea id="chat-input" rows="2" placeholder="Message the memory-enabled agent... (Enter to send, Shift+Enter for newline)"></textarea>
+                <div class="composer-footer">
+                  <label class="small muted"><input type="checkbox" id="chk-auto-extract" checked /> Auto-extract memories on turn</label>
+                  <button class="btn btn-primary" id="btn-send">Send Message</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sleek Collapsible Turn Context Drawer -->
+          <aside id="chat-xray-drawer" class="xray-drawer">
+            <div class="drawer-section">
+              <div class="section-head">
+                <h3>Context Window Budget</h3>
+                <span class="small muted" id="budget-summary-label">0 / 4096 tok</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" id="budget-meter-fill" style="width:0%"></div></div>
+              <div id="layer-token-bars" class="token-grid"></div>
+            </div>
+
+            <div class="drawer-section drawer-grow">
+              <div class="subtabs" id="studio-inspector-tabs">
+                <button class="subtab active" data-tab="working">Working</button>
+                <button class="subtab" data-tab="episodic">Episodic</button>
+                <button class="subtab" data-tab="semantic">Semantic</button>
+                <button class="subtab" data-tab="procedural">Procedural</button>
+                <button class="subtab" data-tab="prompt">Prompt</button>
+              </div>
+              <div id="studio-inspector-body" class="drawer-scroll"></div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ========== PAGE 2: SCENARIOS & ABLATION LAB ========== -->
+      <section id="page-scenarios" class="page">
+        <div class="page-header">
+          <div>
+            <h2>Guided Scenarios &amp; Ablation Lab</h2>
+            <p class="muted">Step through curated multi-turn demonstrations of all 4 cognitive memory types or run side-by-side layer ablation tests.</p>
+          </div>
+          <select id="scenario-select" class="select-wide"></select>
+        </div>
+
+        <div class="card">
+          <div class="section-head">
+            <div>
+              <h3 id="scenario-title">Scenario</h3>
+              <p class="muted small" id="scenario-desc"></p>
+            </div>
+            <span class="pill" id="scenario-focus-badge">—</span>
+          </div>
+          <div id="scenario-steps" class="scenario-timeline"></div>
+          <div id="scenario-output-box" class="scenario-output hidden">
+            <div class="section-head">
+              <h3>Latest Step Result</h3>
+              <span class="small muted" id="scenario-output-meta"></span>
+            </div>
+            <div id="scenario-output-body" class="markdown-body"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="section-head">
+            <div>
+              <h3>Side-by-Side Memory Ablation Lab</h3>
+              <p class="muted small">Compare how the agent answers the same prompt with <strong>All 4 Layers Enabled</strong> vs. a custom ablated subset (non-destructive).</p>
+            </div>
+            <button class="btn btn-primary" id="btn-run-ablation">Run Ablation Comparison</button>
+          </div>
+          <div class="ablation-controls">
+            <textarea id="ablation-prompt-input" rows="2" placeholder="Ask a recall question, e.g., What database do I use and how did we fix Bedrock 429 throttling?">What database do I use, how did we fix Bedrock 429 throttling, and what formatting rule should you follow?</textarea>
+            <div class="layer-pills" style="margin-top:8px">
+              <span class="small muted">Ablated Run Enables:</span>
+              <label class="layer-pill working"><input type="checkbox" id="lab-working" checked /> Working</label>
+              <label class="layer-pill episodic"><input type="checkbox" id="lab-episodic" /> Episodic</label>
+              <label class="layer-pill semantic"><input type="checkbox" id="lab-semantic" /> Semantic</label>
+              <label class="layer-pill procedural"><input type="checkbox" id="lab-procedural" /> Procedural</label>
+            </div>
+          </div>
+          <div id="ablation-result" class="ablation-grid hidden"></div>
+        </div>
+      </section>
+
+      <!-- ========== PAGE 3: LIVE DATA-FLOW MONITOR ========== -->
+      <section id="page-flow" class="page">
+        <div class="page-header">
+          <div>
+            <h2>Live Data-Flow &amp; Context Update Monitor</h2>
+            <p class="muted">Real-time Server-Sent Events (SSE) visualization of memory reads, budget trimming, LLM generation, and persistent storage writes.</p>
+          </div>
+          <div class="row-gap">
+            <span class="pill" id="sse-status-pill">Connecting SSE...</span>
+            <button class="btn btn-sm btn-outline" id="btn-flow-clear">Clear Feed</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="pipeline-diagram" id="pipeline-diagram">
+            <div class="pipe-node" data-stage="input">
+              <div class="pipe-title">1. Input</div>
+              <div class="pipe-metric" id="node-metric-input">Idle</div>
+            </div>
+            <div class="pipe-arrow">→</div>
+            <div class="pipe-node node-working" data-stage="working">
+              <div class="pipe-title">2. Working Buffer</div>
+              <div class="pipe-metric" id="node-metric-working">Idle</div>
+            </div>
+            <div class="pipe-arrow">→</div>
+            <div class="pipe-stack">
+              <div class="pipe-node node-episodic" data-stage="episodic">
+                <div class="pipe-title">3a. Episodic</div>
+                <div class="pipe-metric" id="node-metric-episodic">Idle</div>
+              </div>
+              <div class="pipe-node node-semantic" data-stage="semantic">
+                <div class="pipe-title">3b. Semantic</div>
+                <div class="pipe-metric" id="node-metric-semantic">Idle</div>
+              </div>
+              <div class="pipe-node node-procedural" data-stage="procedural">
+                <div class="pipe-title">3c. Procedural</div>
+                <div class="pipe-metric" id="node-metric-procedural">Idle</div>
+              </div>
+            </div>
+            <div class="pipe-arrow">→</div>
+            <div class="pipe-node" data-stage="budget">
+              <div class="pipe-title">4. Context Budget</div>
+              <div class="pipe-metric" id="node-metric-budget">Idle</div>
+            </div>
+            <div class="pipe-arrow">→</div>
+            <div class="pipe-node" data-stage="llm">
+              <div class="pipe-title">5. LLM</div>
+              <div class="pipe-metric" id="node-metric-llm">Idle</div>
+            </div>
+            <div class="pipe-arrow">→</div>
+            <div class="pipe-node" data-stage="consolidation">
+              <div class="pipe-title">6. Consolidate</div>
+              <div class="pipe-metric" id="node-metric-consolidation">Idle</div>
+            </div>
+            <div class="pipe-arrow">→</div>
+            <div class="pipe-node node-storage" data-stage="storage">
+              <div class="pipe-title">7. Persistent Store</div>
+              <div class="pipe-metric" id="node-metric-storage">Idle</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <div class="section-head">
+              <h3>Latest Context &amp; Mutation Delta</h3>
+              <span class="small muted" id="flow-context-meta">Waiting for activity...</span>
+            </div>
+            <div id="flow-context-diff">
+              <div class="empty-state">Run a chat turn or scenario step to inspect context window utilization, working evictions, and Mem0 mutations.</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="section-head">
+              <h3>Streaming Event Ledger</h3>
+              <select id="flow-stage-filter" style="width:160px">
+                <option value="">All Stages</option>
+                <option value="working">Working</option>
+                <option value="episodic">Episodic</option>
+                <option value="semantic">Semantic</option>
+                <option value="procedural">Procedural</option>
+                <option value="budget">Budget</option>
+                <option value="llm">LLM</option>
+                <option value="consolidation">Consolidation</option>
+                <option value="storage">Storage</option>
+              </select>
+            </div>
+            <div id="flow-event-ledger" class="event-ledger"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== PAGE 4: MEMORY & PERSISTENT STORE EXPLORER ========== -->
+      <section id="page-store" class="page">
+        <div class="page-header">
+          <div>
+            <h2>Persistent &amp; Episodic Memory Explorer</h2>
+            <p class="muted">Inspect, search, edit, or delete what each cognitive store currently holds, and browse S3-layout Object Store snapshots.</p>
+          </div>
+          <div class="row-gap">
+            <input id="store-filter-user" type="text" placeholder="Filter User ID (default: active)" style="width:190px" />
+            <input id="store-search-query" type="text" placeholder="Search records..." style="width:180px" />
+            <button class="btn btn-sm" id="btn-store-refresh">Refresh</button>
+            <button class="btn btn-sm btn-primary" id="btn-store-snapshot">Sync Object Store</button>
+          </div>
+        </div>
+
+        <div id="store-stats-pills" class="row-gap" style="margin-bottom:14px"></div>
+
+        <div class="two-col-grid" style="grid-template-columns:1.35fr 1fr">
+          <div class="card">
+            <div class="subtabs" id="store-layer-tabs">
+              <button class="subtab active" data-store-tab="episodic">Episodic Timeline</button>
+              <button class="subtab" data-store-tab="semantic">Semantic Facts</button>
+              <button class="subtab" data-store-tab="procedural">Procedural Rules</button>
+              <button class="subtab" data-store-tab="working">Working SQLite Sessions</button>
+              <button class="subtab" data-store-tab="objects">Object-Store Keys (S3-Ready)</button>
+            </div>
+            <div id="store-records-container" class="store-records"></div>
+          </div>
+
+          <div class="card">
+            <h3>Add Record / Inspect Raw Payload</h3>
+            <div class="quick-add-box">
+              <div class="row-gap">
+                <select id="add-mem-layer" style="width:180px">
+                  <option value="semantic">Semantic Fact</option>
+                  <option value="episodic">Episodic Event</option>
+                  <option value="procedural">Procedural Rule / SOP</option>
+                </select>
+                <label class="small muted"><input type="checkbox" id="add-mem-infer" /> Run LLM extraction</label>
+              </div>
+              <textarea id="add-mem-content" rows="2" placeholder="Manually store a memory in Mem0 + Object Store..."></textarea>
+              <button class="btn btn-sm btn-primary" id="btn-add-memory">Save to Store</button>
+            </div>
+            <hr class="sep" />
+            <div class="small muted" style="margin-bottom:6px">Raw Persistent JSON</div>
+            <pre id="store-json-preview" class="json-preview">Click "Inspect" on any record or click any Object-Store key to view its raw JSON payload.</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== PAGE 5: MEMORY & CONTEXT TUNING ========== -->
+      <section id="page-memory" class="page">
+        <div class="page-header">
+          <div>
+            <h2>Memory &amp; Context Tuning</h2>
+            <p class="muted">Customize context length, overflow trimming, eviction policies, recency decay, thresholds, and Mem0 prompts.</p>
+          </div>
+          <div class="row-gap">
+            <button class="btn btn-sm btn-outline" id="btn-export-config">Export JSON</button>
+            <button class="btn btn-sm btn-warn" id="btn-reset-config">Reset Default</button>
+            <button class="btn btn-sm btn-primary" data-save-config>Apply &amp; Save</button>
+          </div>
+        </div>
+
+        <div class="card preset-bar">
+          <span class="small muted">One-Click Presets:</span>
+          <button class="btn btn-sm" data-preset="local_08b_tight">Local 0.8B • 2K Tight</button>
+          <button class="btn btn-sm" data-preset="local_08b_balanced">Local 0.8B • 4K Balanced</button>
+          <button class="btn btn-sm" data-preset="ollama_gemma4_cloud">Ollama gemma4:31b-cloud • 16K</button>
+          <button class="btn btn-sm" data-preset="bedrock_nemotron_16k">Bedrock Mantle (.env) • 16K</button>
+          <button class="btn btn-sm" data-preset="cloud_high_recall_32k">Custom Cloud • 32K</button>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <h3>Global Context Window &amp; Overflow</h3>
+            <div class="form-grid">
+              <label>Total Context Length (tokens)
+                <input id="cfg-total-ctx" type="number" min="512" max="262144" step="256" />
+              </label>
+              <label>System Prompt Budget (tokens)
+                <input id="cfg-sys-tokens" type="number" min="50" max="8192" />
+              </label>
+              <label>Overflow Strategy
+                <select id="cfg-overflow-strategy">
+                  <option value="priority_drop">Priority Drop (keep top-priority layers)</option>
+                  <option value="proportional_trim">Proportional Trim across layers</option>
+                  <option value="summarize_overflow">Summarize Overflow via LLM</option>
+                </select>
+              </label>
+              <label>Layer Priority Order
+                <input id="cfg-priority-order" type="text" value="procedural,working,semantic,episodic" />
+              </label>
+            </div>
+            <label class="row-gap small"><input type="checkbox" id="cfg-sync-num-ctx" checked /> Sync Ollama <code>num_ctx</code> to Total Context Length</label>
+          </div>
+
+          <div class="card">
+            <h3>Layer 1: Working Memory</h3>
+            <div class="form-grid">
+              <label class="row-gap small"><input type="checkbox" id="cfg-wm-enabled" /> Working Enabled</label>
+              <label class="row-gap small"><input type="checkbox" id="cfg-wm-auto-consolidate" /> Auto-Consolidate Evictions</label>
+              <label>Max Turns <input id="cfg-wm-max-turns" type="number" min="1" max="100" /></label>
+              <label>Max Tokens <input id="cfg-wm-max-tokens" type="number" min="64" max="65536" /></label>
+              <label>Eviction Policy
+                <select id="cfg-wm-eviction">
+                  <option value="consolidate_to_long_term">Consolidate to Long-Term Mem0</option>
+                  <option value="summarize_and_evict">Summarize &amp; Evict</option>
+                  <option value="fifo">FIFO Drop</option>
+                </select>
+              </label>
+              <label class="row-gap small"><input type="checkbox" id="cfg-wm-scratchpad" /> Include Scratchpad</label>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Layer 2: Episodic Memory</h3>
+            <div class="form-grid">
+              <label class="row-gap small"><input type="checkbox" id="cfg-em-enabled" /> Episodic Enabled</label>
+              <label>Top-K <input id="cfg-em-topk" type="number" min="1" max="50" /></label>
+              <label>Max Tokens <input id="cfg-em-max-tokens" type="number" min="64" max="32768" /></label>
+              <label>Similarity Threshold <input id="cfg-em-threshold" type="number" step="0.05" min="0" max="1" /></label>
+              <label>Recency Weight (0–1) <input id="cfg-em-recency-weight" type="number" step="0.05" min="0" max="1" /></label>
+              <label>Decay Half-Life (hrs) <input id="cfg-em-half-life" type="number" step="1" min="0.5" max="8760" /></label>
+              <label>Consolidation Trigger
+                <select id="cfg-em-trigger">
+                  <option value="every_n_turns">Every N Turns</option>
+                  <option value="on_session_end">On Session End / Manual</option>
+                  <option value="manual_only">Manual Only</option>
+                </select>
+              </label>
+              <label>Interval Turns (N) <input id="cfg-em-interval" type="number" min="1" max="50" /></label>
+            </div>
+            <label class="small muted">Custom Episodic Extraction Prompt
+              <textarea id="cfg-em-prompt" rows="3"></textarea>
+            </label>
+          </div>
+
+          <div class="card">
+            <h3>Layer 3: Semantic &amp; Layer 4: Procedural</h3>
+            <div class="form-grid">
+              <label class="row-gap small"><input type="checkbox" id="cfg-sm-enabled" /> Semantic Enabled</label>
+              <label class="row-gap small"><input type="checkbox" id="cfg-sm-infer" /> LLM Conflict Resolution (ADD/UPDATE/DELETE)</label>
+              <label>Semantic Top-K <input id="cfg-sm-topk" type="number" min="1" max="50" /></label>
+              <label>Semantic Max Tokens <input id="cfg-sm-max-tokens" type="number" min="64" max="32768" /></label>
+              <label>Semantic Threshold <input id="cfg-sm-threshold" type="number" step="0.05" min="0" max="1" /></label>
+              <label>Extraction Mode
+                <select id="cfg-sm-mode">
+                  <option value="auto_every_turn">Auto Every Turn</option>
+                  <option value="on_consolidation">On Consolidation Only</option>
+                  <option value="manual_only">Manual Only</option>
+                </select>
+              </label>
+            </div>
+            <label class="small muted">Custom Semantic Fact Extraction Prompt
+              <textarea id="cfg-sm-prompt" rows="2"></textarea>
+            </label>
+            <hr class="sep" />
+            <div class="form-grid">
+              <label class="row-gap small"><input type="checkbox" id="cfg-pm-enabled" /> Procedural Enabled</label>
+              <label class="row-gap small"><input type="checkbox" id="cfg-pm-autolearn" /> Auto-Learn Rules from Feedback</label>
+              <label>Procedural Top-K <input id="cfg-pm-topk" type="number" min="1" max="50" /></label>
+              <label>Procedural Max Tokens <input id="cfg-pm-max-tokens" type="number" min="64" max="32768" /></label>
+              <label>Retrieval Mode
+                <select id="cfg-pm-mode">
+                  <option value="hybrid">Hybrid (Pinned + Query Search)</option>
+                  <option value="semantic_by_query">Semantic Search Only</option>
+                  <option value="always_include_pinned">Always Include Pinned</option>
+                </select>
+              </label>
+              <label class="row-gap small"><input type="checkbox" id="cfg-pm-infer" /> Summarize Rules on Add</label>
+            </div>
+            <label class="small muted">Custom Procedural Rule Prompt
+              <textarea id="cfg-pm-prompt" rows="2"></textarea>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== PAGE 6: MODELS, CLOUD APIS & STORAGE ========== -->
+      <section id="page-models" class="page">
+        <div class="page-header">
+          <div>
+            <h2>Models, Cloud APIs &amp; Persistent Storage</h2>
+            <p class="muted">Switch seamlessly between Bedrock Mantle (.env), Local Ollama, any OpenAI-compatible Cloud API, and Local or S3 Object Storage.</p>
+          </div>
+          <button class="btn btn-primary" data-save-config>Apply &amp; Save</button>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card">
+            <h3>Primary Chat &amp; Extraction LLM</h3>
+            <div class="form-grid">
+              <label>Provider
+                <select id="cfg-llm-provider">
+                  <option value="ollama">Local Ollama</option>
+                  <option value="bedrock_mantle">Amazon Bedrock Mantle (.env)</option>
+                  <option value="openai_compatible">Custom Cloud OpenAI-Compatible</option>
+                </select>
+              </label>
+              <label>Base URL <input id="cfg-llm-base-url" type="text" /></label>
+              <label>Model ID
+                <div class="row-gap">
+                  <input id="cfg-llm-model" type="text" />
+                  <button class="btn btn-xs" id="btn-discover-models" type="button">List</button>
+                </div>
+              </label>
+              <label>Discovered Models
+                <select id="cfg-discovered-models"><option value="">Click "List" to query endpoint</option></select>
+              </label>
+              <label>API Key (blank uses .env)
+                <input id="cfg-llm-api-key" type="password" placeholder="Uses .env key if configured" />
+                <span class="small muted" id="cfg-llm-key-status"></span>
+              </label>
+              <label>Thinking Mode
+                <select id="cfg-llm-thinking">
+                  <option value="off">Off (fast / crisp JSON)</option>
+                  <option value="auto">Auto</option>
+                  <option value="budget">Token Budget (Bedrock)</option>
+                </select>
+              </label>
+              <label>Temperature <input id="cfg-llm-temp" type="number" step="0.05" min="0" max="2" /></label>
+              <label>Top P <input id="cfg-llm-top-p" type="number" step="0.05" min="0" max="1" /></label>
+              <label>Max Output Tokens <input id="cfg-llm-max-out" type="number" min="64" max="32768" /></label>
+              <label>Reasoning Budget <input id="cfg-llm-reasoning-budget" type="number" min="0" max="32768" /></label>
+            </div>
+            <label class="row-gap small"><input type="checkbox" id="cfg-split-extractor" /> Use separate LLM for Mem0 extraction (Split Mode)</label>
+            <div id="cfg-extractor-box" class="sub-box hidden">
+              <div class="form-grid">
+                <label>Extractor Provider
+                  <select id="cfg-ext-provider">
+                    <option value="ollama">Local Ollama</option>
+                    <option value="bedrock_mantle">Bedrock Mantle (.env)</option>
+                    <option value="openai_compatible">Custom Cloud API</option>
+                  </select>
+                </label>
+                <label>Extractor Base URL <input id="cfg-ext-base-url" type="text" /></label>
+                <label>Extractor Model ID <input id="cfg-ext-model" type="text" /></label>
+                <label>Extractor API Key <input id="cfg-ext-api-key" type="password" placeholder="Optional override" /></label>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Vector Embedder &amp; Object Storage</h3>
+            <div class="form-grid">
+              <label>Embedder Provider
+                <select id="cfg-emb-provider">
+                  <option value="fastembed">FastEmbed (Local ONNX)</option>
+                  <option value="ollama">Ollama Embeddings</option>
+                  <option value="huggingface">HuggingFace Sentence-Transformers</option>
+                  <option value="openai">Cloud OpenAI-Compatible</option>
+                </select>
+              </label>
+              <label>Embedder Model <input id="cfg-emb-model" type="text" /></label>
+              <label>Embedding Dims <input id="cfg-emb-dims" type="number" min="64" max="8192" /></label>
+              <label>Embedder Base URL <input id="cfg-emb-base-url" type="text" placeholder="Optional" /></label>
+            </div>
+            <hr class="sep" />
+            <div class="form-grid">
+              <label>Persistent Storage Backend
+                <select id="cfg-storage-backend">
+                  <option value="local">Local Object Store (./data/object_store)</option>
+                  <option value="s3">Amazon S3 / MinIO Object Store</option>
+                </select>
+              </label>
+              <label>S3 Bucket <input id="cfg-s3-bucket" type="text" placeholder="my-memory-bucket" /></label>
+              <label>S3 Prefix <input id="cfg-s3-prefix" type="text" placeholder="agent-memory/" /></label>
+              <label>S3 Endpoint URL <input id="cfg-s3-endpoint" type="text" placeholder="Blank for AWS S3 or MinIO URL" /></label>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
